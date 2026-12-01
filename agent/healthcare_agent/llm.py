@@ -24,7 +24,7 @@ def make_model() -> Any:
         # Anthropic direct. Requires ANTHROPIC_API_KEY.
         from strands.models import AnthropicModel
         return AnthropicModel(
-            model_id=os.getenv("ANTHROPIC_MODEL_ID", "claude-sonnet-4-5-20250929"),
+            model_id=os.getenv("ANTHROPIC_MODEL_ID", "claude-sonnet-5-5"),
             api_key=os.environ["ANTHROPIC_API_KEY"],
         )
 
@@ -33,7 +33,7 @@ def make_model() -> Any:
         # Requires the `bedrock` extra (boto3).
         from strands.models import BedrockModel
         return BedrockModel(
-            model_id=os.getenv("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            model_id=os.getenv("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-5-5"),
             region_name=os.getenv("AWS_REGION", "us-east-1"),
         )
 
