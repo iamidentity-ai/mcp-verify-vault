@@ -108,7 +108,9 @@ async function getAdminToken(): Promise<string> {
 
 async function api(method: string, path: string, token: string, body?: unknown) {
   if (body && path.includes('/applications')) {
-    console.log(`[DEBUG] Request body: ${JSON.stringify(body, null, 2)}`);
+    // Redact client secrets: the in-place update PUTs the full app record.
+    const redacted = JSON.stringify(body, (k, v) => (k === 'clientSecret' ? '<redacted>' : v), 2);
+    console.log(`[DEBUG] Request body: ${redacted}`);
   }
   const res = await fetch(`${BASE}${path}`, {
     method,
@@ -246,9 +248,9 @@ async function upsertAccessPolicy(token: string, attrId: string): Promise<string
 //     actor: the MCP server mints an access token with it and sends it as
 //     actor_token on every Token Exchange. The TE app requires that actor
 //     token (actorTokenRequired:true) and copies the actor's sub into the
-//     OBO JWT at "actor-token" (introspect mapping from HashiCorp's IBM
-//     Verify guide). Vault reads it with actor_claim "actor-token.sub" and
-//     resolves it to the agent's entity and Agent Registry record.
+//     OBO JWT at "actor-token" (a token.attributeMappings entry; see
+//     TE_TOKEN_MAPPINGS). Vault reads it with actor_claim "actor-token.sub"
+//     and resolves it to the agent's entity and Agent Registry record.
 //
 //   - The settings Vault depends on live in two small override objects
 //     (uiAdditionalConfig, teAdditionalConfig) that are applied both when an
@@ -270,6 +272,17 @@ function uiAdditionalConfig(agentClientId: string): Record<string, unknown> {
   };
 }
 
+// TE app: JWT claim that carries the actor. Verified live: an
+// introspectResponseMap entry only changes introspection output, so the OBO
+// JWT had no actor and Vault resolved the clinician alone (the agent ceiling
+// was never applied). A token.attributeMappings entry puts it in the JWT.
+const TE_TOKEN_MAPPINGS = [
+  {
+    targetName: 'actor-token',
+    function: { custom: 'statements:\n- return: >-\n    {\n       "sub": requestContext["actor_token"].sub\n    }' },
+  },
+];
+
 // TE app: delegation (actor) settings + the RAR type Vault evaluates.
 function teAdditionalConfig(): Record<string, unknown> {
   return {
@@ -278,11 +291,6 @@ function teAdditionalConfig(): Record<string, unknown> {
     subjectTokenTypes: [ACCESS_TOKEN_TYPE],
     requestedTokenTypes: [ACCESS_TOKEN_TYPE],
     skipDefaultMayActValidation: SKIP_MAY_ACT,
-    // From HashiCorp's IBM Verify guide: copy the actor token's sub into the
-    // issued token at "actor-token", so the OBO JWT carries actor-token.sub.
-    introspectResponseMap: [
-      { name: 'actor-token', custom: '{"sub":requestContext["actor_token"].sub}' },
-    ],
     // Only vault:path_access authorization details are accepted.
     restrictAuthDetailTypes: true,
     authDetailTypes: [{ type: RAR_TYPE }],
@@ -488,7 +496,7 @@ function buildTokenExchangeBody(policyId: string): Record<string, unknown> {
         entitlements: [],
         restrictEntitlements: false,
         grantProperties: { generateDeviceFlowQRCode: 'false' },
-        token: { accessTokenType: 'jwt' },
+        token: { accessTokenType: 'jwt', attributeMappings: TE_TOKEN_MAPPINGS },
         consentAction: 'always_prompt',
         requirePkceVerification: 'true',
       },
@@ -717,10 +725,16 @@ async function updateAppInPlace(token: string, id: string, kind: AppKind, opts: 
     : {};
   props.additionalConfig = { ...(props.additionalConfig ?? {}), ...overrides };
   if (kind === 'te') {
+    // Earlier versions put the actor mapping here; it never reached the JWT.
+    delete props.additionalConfig.introspectResponseMap;
     const desired = buildTokenExchangeBody(opts.policyId!) as { authPolicy: unknown; providers: { oidc: { scopes: unknown; restrictScopes: unknown } } };
     full.authPolicy = desired.authPolicy;
     full.providers!.oidc!.scopes = desired.providers.oidc.scopes;
     full.providers!.oidc!.restrictScopes = desired.providers.oidc.restrictScopes;
+    (full.providers!.oidc as { token?: Record<string, unknown> }).token = {
+      ...((full.providers!.oidc as { token?: Record<string, unknown> }).token ?? {}),
+      attributeMappings: TE_TOKEN_MAPPINGS,
+    };
   }
   await api('PUT', `/v1.0/applications/${id}`, token, full);
 }
