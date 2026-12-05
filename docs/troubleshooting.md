@@ -94,7 +94,13 @@ Should return `{"status":"ok","service":"vva-mcp-server"}`. If you get connectio
 
 **Symptom.** A tool call fails and the MCP server log shows a `vault_creds_denied` line, with an error from `src/vault/vault-client.ts` such as `Vault RAR_NO_MATCH on database/creds/healthcare-records`, `Vault CEILING_POLICY_DENIED`, `Vault could not map the OBO JWT to an entity ("no alias found")`, or `Vault denied ... (403)`.
 
-**Diagnosis.** The MCP server reads the credential with a plain `GET /v1/database/creds/<role>` and the OBO JWT as `X-Vault-Token`. Vault validates the JWT against the `verify` OAuth resource server profile, resolves the clinician from `sub` and the agent from `actor-token.sub`, and then requires the agent's ceiling policy, the clinician's policy, and the token's RAR to all allow the read. Each failure below breaks one link of that chain. The MCP server maps the error codes it recognizes to the messages above; the subsections tell you which link and how to fix it.
+**Diagnosis.** For most JWT failures Vault answers with a bare `permission denied` and the reason exists only in the Vault server log. Read it first:
+
+```bash
+docker logs vva-vault 2>&1 | grep -A6 "failed to validate jwt"
+```
+
+The MCP server reads the credential with a plain `GET /v1/database/creds/<role>` and the OBO JWT as `X-Vault-Token`. Vault validates the JWT against the `verify` OAuth resource server profile, resolves the clinician from `sub` and the agent from `actor-token.sub`, and then requires the agent's ceiling policy, the clinician's policy, and the token's RAR to all allow the read. Each failure below breaks one link of that chain. The MCP server maps the error codes it recognizes to the messages above; the subsections tell you which link and how to fix it.
 
 **Fix.** Find the subsection that matches the message. If none does, turn on claim logging ([5f](#5f-actor-claim-mismatch-and-how-to-inspect-the-obo-claims)) and compare the claims against what the Vault bootstrap configured.
 
@@ -115,7 +121,7 @@ Expected: a `version` ending in `+ent` and `"enterprise": true`. `docker logs vv
 
 ### 5b. `no alias found`
 
-**Symptom.** `Vault could not map the OBO JWT to an entity ... ("no alias found")`.
+**Symptom.** The MCP server reports `Vault denied ... (403)` and the response body is only `permission denied`. The Vault server log has `failed to validate jwt` with `alias not found for issuer="...", external_id="<id>"` followed by `error looking up entity` (the clinician, `sub`) or `error looking up actor entity` (the agent, `actor-token.sub`). Vault 2.2.2 does not put the words `no alias found` in the response.
 
 **Diagnosis.** Vault found no entity alias for the JWT's `sub` (the clinician) or for its `actor-token.sub` (the agent), on the profile's issuer. Three causes, most common first:
 
@@ -142,11 +148,11 @@ Expected: every alias the bootstrap created is bound to the same issuer as the p
 
 ### 5c. The agent is not in the Agent Registry
 
-**Symptom.** Vault returns 403 (the MCP server reports `Vault denied ... (403)`) even though both aliases exist.
+**Symptom.** Vault returns HTTP 400 (the MCP server reports `agent_not_registered`) with the body `OAuth credentials require the entity to have an agent registration; please register the entity via the agent-registry path permission denied`, even though the aliases exist. It applies to the clinician's entity as well as the agent's.
 
-**Diagnosis.** An entity with no Agent Registry record cannot authenticate with an OAuth JWT. The registry record is also where the ceiling policy is attached.
+**Diagnosis.** An entity with no Agent Registry record cannot authenticate with an OAuth JWT. The agent's record is also where the ceiling policy is attached. `infra/vault/add-clinician.sh` registers each clinician too; a clinician added with an older copy of the script has an entity and alias but no record.
 
-**Fix.** Check the record, and re-run the bootstrap if it is missing or points at a different entity id:
+**Fix.** Check the record, and re-run the bootstrap (or `add-clinician.sh` for a clinician) if it is missing or points at a different entity id:
 
 ```bash
 docker exec -e VAULT_TOKEN=vva-dev-root-token vva-vault \
@@ -157,7 +163,11 @@ Expected: a record whose `entity_id` matches `vault read -field=id identity/enti
 
 ### 5d. `RAR_NO_MATCH`
 
-**Symptom.** `Vault RAR_NO_MATCH on database/creds/<role>`.
+**Symptom.** `Vault RAR_NO_MATCH on database/creds/<role>`. The response is HTTP 403 with this body:
+
+```
+{"errors":["2 errors occurred:\n\t* RAR_NO_MATCH: No valid authorization_details claim found matching this request.\n\t* permission denied\n\n"]}
+```
 
 **Diagnosis.** The OBO carries no `authorization_details` entry of type `vault:path_access` whose `path` and `capabilities` cover this read. Causes:
 
@@ -170,7 +180,11 @@ Expected: a record whose `entity_id` matches `vault read -field=id identity/enti
 
 ### 5e. `CEILING_POLICY_DENIED`
 
-**Symptom.** `Vault CEILING_POLICY_DENIED on database/creds/<role>`.
+**Symptom.** `Vault CEILING_POLICY_DENIED on database/creds/<role>`. The response is HTTP 403 with this body:
+
+```
+{"errors":["2 errors occurred:\n\t* CEILING_POLICY_DENIED: actor ceiling policy denied permission\n\t* permission denied\n\n"]}
+```
 
 **Diagnosis.** The agent's ceiling policy does not allow the path. In this lab `healthcare-agent-ceiling` allows `read` on both database roles, so this means the policy was edited, the registry record lists a different ceiling, or the MCP server asked for a path outside the two roles.
 
@@ -184,9 +198,9 @@ Expected: `read` on `database/creds/healthcare-records` and `database/creds/heal
 
 ### 5f. Actor claim mismatch, and how to inspect the OBO claims
 
-**Symptom.** `no alias found` or a 403 even though the agent alias, the registry record, and the clinician alias all look right.
+**Symptom.** A 403 (server log `error looking up actor entity`) even though the agent alias, the registry record, and the clinician alias all look right.
 
-**Diagnosis.** Vault reads the actor from the claim named by the profile's `actor_claim`, which this lab sets to `actor-token.sub` (from `VAULT_OAUTH_ACTOR_CLAIM`, following HashiCorp's IBM Verify guide). If your tenant puts the actor somewhere else, for example the RFC 8693 `act.sub`, Vault sees no actor. This is also the claim to check first if only the VIP path fails: that OBO comes from the second-leg `jwt_bearer` call, and the actor has to survive that leg too.
+**Diagnosis.** Vault reads the actor from the claim named by the profile's `actor_claim`, which this lab sets to `actor-token.sub` (from `VAULT_OAUTH_ACTOR_CLAIM`, following HashiCorp's IBM Verify guide). If your tenant puts the actor somewhere else, for example the RFC 8693 `act.sub`, Vault sees no actor. The mapping that writes `actor-token.sub` must be a Token Exchange app token attribute mapping; an `introspectResponseMap` entry never reaches the JWT (the OBO then has no actor claim at all and the agent ceiling is silently not applied). This is also the claim to check first if only the VIP path fails: that OBO comes from the second-leg `jwt_bearer` call, and the actor has to survive that leg too.
 
 **Fix.** Log the claims of each OBO. In `mcp-server/.env` set:
 

@@ -30,7 +30,7 @@ VAULT_DB_MOUNT=database
 VAULT_ROLE=healthcare-records
 VAULT_VIP_ROLE=healthcare-records-vip
 POSTGRES_HOST=127.0.0.1
-POSTGRES_PORT=5432
+POSTGRES_PORT=15432
 POSTGRES_DB=healthcare
 PORT=3012
 ```
@@ -52,7 +52,6 @@ Expected:
 
 ```
 [vva-mcp-server] listening on http://127.0.0.1:3012
-[vva-mcp-server] /healthz, /tool, /mcp registered
 ```
 
 The server runs in the foreground. Leave the terminal open; you will tail this log when you exercise the smoke test. If you want it in the background, you can run `npm run dev &`, but a foreground tail is more useful for the first run.

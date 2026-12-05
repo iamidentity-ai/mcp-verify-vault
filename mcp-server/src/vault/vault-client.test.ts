@@ -146,6 +146,16 @@ describe('explainVaultError', () => {
     expect(e.code).toBe('ceiling_policy_denied');
   });
 
+  it('recognises the real 2.2.2 ceiling and RAR_NO_MATCH bodies', () => {
+    const ceil = '{"errors":["2 errors occurred:\\n\\t* CEILING_POLICY_DENIED: actor ceiling policy denied permission\\n\\t* permission denied\\n\\n"]}';
+    expect(explainVaultError(403, ceil, 'p').code).toBe('ceiling_policy_denied');
+    const rar = '{"errors":["2 errors occurred:\\n\\t* RAR_NO_MATCH: No valid authorization_details claim found matching this request.\\n\\t* permission denied\\n\\n"]}';
+    expect(explainVaultError(403, rar, 'p').code).toBe('rar_no_match');
+  });
+  it('recognises the unregistered-entity 400', () => {
+    const body = '{"errors":["OAuth credentials require the entity to have an agent registration; please register the entity via the agent-registry path permission denied"]}';
+    expect(explainVaultError(400, body, 'p').code).toBe('agent_not_registered');
+  });
   it('recognises "no alias found"', () => {
     const e = explainVaultError(403, '{"errors":["no alias found"]}', 'p');
     expect(e.code).toBe('no_alias_found');

@@ -45,6 +45,7 @@ export class VaultCredsError extends Error {
       | 'rar_no_match'
       | 'ceiling_policy_denied'
       | 'no_alias_found'
+      | 'agent_not_registered'
       | 'permission_denied'
       | 'vault_error',
     public readonly status: number,
@@ -184,7 +185,14 @@ export function explainVaultError(status: number, body: string, path: string): V
       `Vault CEILING_POLICY_DENIED on ${path}: the agent's ceiling policy (healthcare-agent-ceiling) does not allow this path. ` +
       `Re-run infra/vault/bootstrap-vault.sh or fix the policy. Vault said: ${body}`);
   }
-  if (/no alias found/i.test(body)) {
+  if (/agent registration/i.test(body)) {
+    // Verified on 2.2.2+ent: HTTP 400. Applies to every entity the OBO resolves to (clinician and agent).
+    return new VaultCredsError('agent_not_registered', status,
+      `Vault needs an Agent Registry record for each entity the OBO resolves to (${path}). ` +
+      'Run infra/vault/bootstrap-vault.sh (agent) or infra/vault/add-clinician.sh (clinician) again. ' +
+      `Vault said: ${body}`);
+  }
+  if (/no alias found|alias not found/i.test(body)) {
     return new VaultCredsError('no_alias_found', status,
       `Vault could not map the OBO JWT to an entity on ${path} ("no alias found"). Either the clinician's Verify user id ` +
       '(sub) has no entity alias (run infra/vault/add-clinician.sh), the agent alias does not match actor-token.sub, ' +
@@ -192,8 +200,10 @@ export function explainVaultError(status: number, body: string, path: string): V
   }
   if (status === 403) {
     return new VaultCredsError('permission_denied', status,
-      `Vault denied ${path} (403). Common causes: the agent is not in the Agent Registry, the OBO actor claim does not ` +
-      'match VAULT_OAUTH_ACTOR_CLAIM, or the clinician entity lacks healthcare-clinician. See docs/troubleshooting.md. ' +
+      `Vault denied ${path} (403). The response body is a bare "permission denied" for JWT failures: the cause is only in the Vault ` +
+      'server log (docker logs vva-vault 2>&1 | grep -A6 "failed to validate jwt"). Typical causes: no entity alias for the ' +
+      'clinician (sub) or the agent (actor-token.sub), a mismatched actor claim, or the clinician entity lacks healthcare-clinician. ' +
+      'See docs/troubleshooting.md. ' +
       `Vault said: ${body}`);
   }
   return new VaultCredsError('vault_error', status, `Vault read of ${path} failed: ${status} ${body}`);
