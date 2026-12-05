@@ -1,4 +1,4 @@
-import type { MintedCred, MintCredOptions } from '../vault/verify-rar-client.js';
+import type { MintedCred, MintCredOptions } from '../vault/vault-client.js';
 import type { exchangeToken as ExchangeTokenFn } from '../verify/token-exchange.js';
 import type { runAsEphemeralRole as RunFn } from '../db/pool.js';
 
@@ -28,29 +28,29 @@ export interface PatientRecordResult {
  * Read a patient chart by MRN.
  *
  * Two-step when the patient is VIP-flagged:
- *   Step A — discovery: mint a credential under the patient_read RAR.
- *     Read just enough to check the vip_flag. No MFA required.
- *   Step B — VIP step-up: mint a fresh credential under the patient_read_vip
- *     RAR. The Verify access policy fires ACTION_MFA_ALWAYS for this RAR
- *     and exchangeToken auto-drives the push + poll + jwt_bearer second
- *     leg. The post-MFA OBO is presented to Vault, a new credential is
- *     minted, and the full chart is returned.
+ *   Step A, discovery: mint a credential from database/creds/healthcare-records
+ *     (RAR path = that role). Read just enough to check the vip_flag. No MFA.
+ *   Step B, VIP step-up: mint a fresh credential from
+ *     database/creds/healthcare-records-vip. The Verify access policy fires
+ *     ACTION_MFA_ALWAYS for a RAR naming that path, and exchangeToken
+ *     auto-drives the push + poll + jwt_bearer second leg. The post-MFA OBO
+ *     is presented to Vault, a new credential is minted, and the full chart
+ *     is returned.
  *
  * For non-VIP patients only Step A runs; no push is sent.
  *
  * Errors thrown by Step B:
- *   MfaError(code='mfa_no_factor')  — clinician has no push factor enrolled
- *   MfaError(code='mfa_denied')      — clinician tapped Deny on the push
- *   MfaError(code='mfa_timeout')     — push not approved within timeout
+ *   MfaError(code='mfa_no_factor'): clinician has no push factor enrolled
+ *   MfaError(code='mfa_denied'):    clinician tapped Deny on the push
+ *   MfaError(code='mfa_timeout'):   push not approved within timeout
  * The MCP server dispatcher catches these and surfaces them to the agent.
  */
 export async function getPatientRecord(opts: GetPatientRecordOpts): Promise<PatientRecordResult> {
   const { mrn, claims, mintCred, runAsEphemeralRole } = opts;
 
-  // Step A: discovery read with patient_read RAR (no MFA)
+  // Step A: discovery read on the standard role (no MFA)
   const discoveryCred = await mintCred({
-    rarType: 'urn:smt:agent:healthcare',
-    rarAction: 'patient_read',
+    vip: false,
     patientMrn: mrn,
     claims,
     exchangeToken: opts.exchangeToken ?? (await import('../verify/token-exchange.js')).exchangeToken,
@@ -79,13 +79,12 @@ export async function getPatientRecord(opts: GetPatientRecordOpts): Promise<Pati
     return { patient: rows[0] ?? null, vipPath: false };
   }
 
-  // Step B: VIP step-up. Mint a fresh credential under patient_read_vip RAR.
+  // Step B: VIP step-up. Mint a fresh credential on the -vip role.
   // exchangeToken auto-drives the MFA flow on mfa_challenge; it throws an
   // MfaError on user denial / timeout / no factor enrolled, which propagates
   // up to the dispatcher.
   const vipCred = await mintCred({
-    rarType: 'urn:smt:agent:healthcare',
-    rarAction: 'patient_read_vip',
+    vip: true,
     patientMrn: mrn,
     claims,
     exchangeToken: opts.exchangeToken ?? (await import('../verify/token-exchange.js')).exchangeToken,

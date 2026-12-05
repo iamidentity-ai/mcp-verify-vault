@@ -38,11 +38,6 @@ agent/agentcore/.env.local
 .vscode/
 *.swp
 
-# Vault plugin binaries are architecture-specific; each dev builds their own.
-infra/vault/plugins/*
-!infra/vault/plugins/README.md
-!infra/vault/plugins/.gitkeep
-
 # Verify bootstrap output (contains client IDs and secrets -- never commit)
 infra/verify/verify-output.json
 .venv-render/

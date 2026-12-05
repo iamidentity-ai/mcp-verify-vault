@@ -1,7 +1,13 @@
+/**
+ * RFC 9396 authorization detail in the shape Vault's native agentic IAM
+ * evaluates. The IBM Verify authorization detail type registered for it
+ * (vault:path_access) has additionalProperties:false, so these three fields
+ * are the only ones allowed: no patient id, no free-form context.
+ */
 export interface RarEntry {
-  type: string;
-  operationDetails?: Record<string, unknown>;
-  [k: string]: unknown;
+  type: string;            // 'vault:path_access'
+  path: string;            // Vault API path without the v1/ prefix
+  capabilities: string[];  // e.g. ['read']
 }
 
 export interface TokenExchangeRequest {

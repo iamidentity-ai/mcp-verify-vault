@@ -1,6 +1,6 @@
 ## Run the agent
 
-The agent is a small Python + Strands process that runs as a FastAPI server. It receives a clinician's prompt over HTTP, forwards the clinician's IBM Verify access token to the MCP server as an `Authorization: Bearer` header, lets Strands decide which MCP tool to call, and streams the model's text response back over Server-Sent Events. The agent has no security responsibilities of its own; everything in the security chain (Token Exchange, RAR, step-up MFA, OBO mint, the Vault verify-rar plugin, the ephemeral PostgreSQL credential) happens inside the MCP server you started in the previous chapter.
+The agent is a small Python + Strands process that runs as a FastAPI server. It receives a clinician's prompt over HTTP, forwards the clinician's IBM Verify access token to the MCP server as an `Authorization: Bearer` header, lets Strands decide which MCP tool to call, and streams the model's text response back over Server-Sent Events. The agent has no security responsibilities of its own; everything in the security chain (Token Exchange, RAR, step-up MFA, OBO mint, Vault's OBO evaluation and database secrets engine, the ephemeral PostgreSQL credential) happens inside the MCP server you started in the previous chapter.
 
 The agent has no AWS dependency. The cookbook's default LLM is Anthropic direct (`claude-sonnet-4-5-20250929`). The full list of swappable LLMs is in the next chapter.
 
@@ -107,7 +107,7 @@ This chapter ran the agent on your laptop. That is plenty for the cookbook's pur
 - **A small VM.** `apt install python3.11 python3.11-venv`, clone the repo, run uvicorn under systemd. The cookbook's resource footprint is tiny.
 - **A laptop, for evaluation.** What you are doing right now.
 
-There is no "preferred" deployment in this cookbook because the security model does not depend on it. The same Verify Token Exchange + Vault verify-rar chain runs regardless of where the agent process lives. The hosting decision is your customer's.
+There is no "preferred" deployment in this cookbook because the security model does not depend on it. The same Verify Token Exchange + Vault OBO chain runs regardless of where the agent process lives. The hosting decision is your customer's.
 
 ## What you just did
 
@@ -115,4 +115,4 @@ You installed the agent's Python dependencies in a virtual environment, configur
 
 ## What you'll do next
 
-Move on to [End-to-end smoke test](./smoke-test.md) to mint a clinician token via OIDC + PKCE, hit `/invoke` with a real prompt, and watch the chain (Verify Token Exchange → Vault verify-rar → ephemeral PostgreSQL → SELECT → return) execute end-to-end. The VIP step-up test in that chapter fires an MFA push to the clinician's phone before returning a VIP chart.
+Move on to [End-to-end smoke test](./smoke-test.md) to mint a clinician token via OIDC + PKCE, hit `/invoke` with a real prompt, and watch the chain (Verify Token Exchange → Vault OBO check → ephemeral PostgreSQL → SELECT → return) execute end-to-end. The VIP step-up test in that chapter fires an MFA push to the clinician's phone before returning a VIP chart.

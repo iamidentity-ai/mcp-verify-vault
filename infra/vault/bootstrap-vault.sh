@@ -1,35 +1,43 @@
 #!/usr/bin/env bash
-# Bootstrap Vault dev mode for the mcp-verify-vault cookbook.
+# Bootstrap Vault Enterprise (dev mode) for the mcp-verify-vault cookbook.
 # Idempotent: run as many times as you like.
 #
 # Pre-requisites:
-#   - `docker compose up -d vault` is already running.
-#   - The compiled verify-rar plugin binary is in infra/vault/plugins/.
-#   - VAULT_ADDR and VAULT_TOKEN are set (or take the defaults below).
+#   - `docker compose up -d` is already running (Postgres + Vault Enterprise).
+#   - Vault is Enterprise 2.1.1 or later (VAULT_LICENSE set in infra/.env).
+#   - The Verify bootstrap (cd infra/verify && npm run bootstrap) has run, so
+#     infra/verify/verify-output.json holds the agent subject and the
+#     clinician user ids. VAULT_AGENT_SUBJECT and VAULT_CLINICIAN_USER_IDS
+#     override the file.
+#   - docker, curl, and jq on the host.
+#
+# What it configures (all stock Vault Enterprise features, no custom plugin):
+#   1. database/ secrets engine, connection "healthcare", roles
+#      healthcare-records and healthcare-records-vip (5-minute TTL).
+#   2. OAuth resource server profile "verify" that trusts the IBM Verify JWKS.
+#   3. Policies: healthcare-clinician, healthcare-agent-ceiling, healthcare-mcp.
+#   4. Entities + aliases for the agent and each clinician.
+#   5. An Agent Registry record for the agent with the ceiling policy.
+#   6. A 24-hour healthcare-mcp service token for the MCP server.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=infra/vault/lib.sh
+. "${SCRIPT_DIR}/lib.sh"
+load_infra_env "${INFRA_DIR}"
 
-# Source infra/.env so the customer can put their values in one file instead
-# of exporting on the command line. Safe to run if the file does not exist.
-if [ -f "${INFRA_DIR}/.env" ]; then
-  set -a
-  # shellcheck disable=SC1090
-  . "${INFRA_DIR}/.env"
-  set +a
-fi
-
-export VAULT_ADDR="${VAULT_ADDR:-http://127.0.0.1:8200}"
-# VAULT_DEV_ROOT_TOKEN is the canonical name in infra/.env (matches the value
-# docker-compose passes to the vault container). Accept VAULT_TOKEN as an
-# alias for back-compat with the bootstrap-all.sh workflow.
-export VAULT_TOKEN="${VAULT_TOKEN:-${VAULT_DEV_ROOT_TOKEN:-vva-dev-root-token}}"
-
-PLUGIN_BIN_NAME="vault-plugin-secrets-verify-rar"
-PLUGIN_MOUNT="verify-rar"
-PLUGIN_ROLE="healthcare-records"
+MIN_VAULT_VERSION="2.1.1"
+DB_MOUNT="database"
+DB_CONNECTION="healthcare"
+ROLE_STANDARD="healthcare-records"
+ROLE_VIP="healthcare-records-vip"
+AGENT_ENTITY_NAME="${VAULT_AGENT_ENTITY_NAME:-vva-healthcare-agent}"
+AGENT_DISPLAY_NAME="${VAULT_AGENT_DISPLAY_NAME:-vva-healthcare-agent}"
+CEILING_POLICY="healthcare-agent-ceiling"
+ACTOR_CLAIM="${VAULT_OAUTH_ACTOR_CLAIM:-actor-token.sub}"
+VERIFY_OUTPUT="${VERIFY_OUTPUT:-${INFRA_DIR}/verify/verify-output.json}"
 
 POSTGRES_HOST="${POSTGRES_HOST:-postgres}"
 POSTGRES_PORT="${POSTGRES_PORT:-5432}"
@@ -38,185 +46,214 @@ POSTGRES_ADMIN_USER="${POSTGRES_ADMIN_USER:-vva_admin}"
 POSTGRES_ADMIN_PASSWORD="${POSTGRES_ADMIN_PASSWORD:-vva_admin_local_dev_only}"
 
 # The rest of the cookbook uses VERIFY_TENANT_HOST (hostname only, no scheme).
-# Accept that as the canonical input and synthesize VERIFY_TENANT_URL from it.
-# Keep VERIFY_TENANT_URL as an override for anyone who exports it directly.
+# VERIFY_TENANT_URL stays as an override for anyone who exports it directly.
 if [ -z "${VERIFY_TENANT_URL:-}" ] && [ -n "${VERIFY_TENANT_HOST:-}" ]; then
   VERIFY_TENANT_URL="https://${VERIFY_TENANT_HOST}"
 fi
 VERIFY_TENANT_URL="${VERIFY_TENANT_URL:?VERIFY_TENANT_HOST (preferred) or VERIFY_TENANT_URL must be set. Add VERIFY_TENANT_HOST=<your-tenant>.verify.ibm.com to infra/.env.}"
-VERIFY_JWKS_URI="${VERIFY_JWKS_URI:-${VERIFY_TENANT_URL%/}/oauth2/jwks}"
+VERIFY_TENANT_URL="${VERIFY_TENANT_URL%/}"
 
 echo "[bootstrap] Vault addr: ${VAULT_ADDR}"
-echo "[bootstrap] Plugin:     ${PLUGIN_BIN_NAME}"
-echo "[bootstrap] Role:       ${PLUGIN_ROLE}"
+echo "[bootstrap] Roles:      ${ROLE_STANDARD}, ${ROLE_VIP}"
 echo ""
 
-# ── 1. Ensure the plugin binary is built and mounted in the container ────────
-PLUGIN_DIR="${SCRIPT_DIR}/plugins"
-PLUGIN_LOCAL_PATH="${PLUGIN_DIR}/${PLUGIN_BIN_NAME}"
-PLUGIN_SOURCE_DIR="${VERIFY_RAR_PLUGIN_SOURCE:-${SCRIPT_DIR}/../../../verify-rar-vault-plugin}"
-
-if ! docker exec vva-vault test -x "/vault/plugins/${PLUGIN_BIN_NAME}"; then
-  echo "[bootstrap] Plugin binary not found in /vault/plugins; attempting local build."
-
-  if [ ! -d "${PLUGIN_SOURCE_DIR}" ]; then
-    echo "ERROR: ${PLUGIN_SOURCE_DIR} not found."
-    echo "       Set VERIFY_RAR_PLUGIN_SOURCE=/path/to/verify-rar-vault-plugin, or copy ${PLUGIN_BIN_NAME} into infra/vault/plugins/."
-    echo "       See infra/vault/docs/PLUGINS.md for details."
-    exit 1
-  fi
-
-  if ! command -v go >/dev/null 2>&1; then
-    echo "ERROR: Go is required to build ${PLUGIN_BIN_NAME}, but go was not found on PATH."
-    echo "       Install Go, or copy a prebuilt Linux binary into infra/vault/plugins/."
-    exit 1
-  fi
-
-  VAULT_UNAME_M=$(docker exec vva-vault uname -m)
-  case "${VAULT_UNAME_M}" in
-    aarch64|arm64) PLUGIN_GOARCH=arm64 ;;
-    x86_64|amd64) PLUGIN_GOARCH=amd64 ;;
-    *)
-      echo "ERROR: Unsupported Vault container architecture: ${VAULT_UNAME_M}"
-      exit 1
-      ;;
-  esac
-
-  mkdir -p "${PLUGIN_DIR}"
-  echo "[bootstrap] Building ${PLUGIN_BIN_NAME} for linux/${PLUGIN_GOARCH} from ${PLUGIN_SOURCE_DIR}."
-  (
-    cd "${PLUGIN_SOURCE_DIR}"
-    GOOS=linux GOARCH="${PLUGIN_GOARCH}" CGO_ENABLED=0 \
-      go build -trimpath -ldflags "-s -w" -o "${PLUGIN_LOCAL_PATH}" "./cmd/${PLUGIN_BIN_NAME}"
-  )
-  chmod +x "${PLUGIN_LOCAL_PATH}"
-fi
-
-if ! docker exec vva-vault test -x "/vault/plugins/${PLUGIN_BIN_NAME}"; then
-  echo "ERROR: /vault/plugins/${PLUGIN_BIN_NAME} not found or not executable inside the vault container."
-  echo "       Build the plugin (see infra/vault/docs/PLUGINS.md) and copy the binary into infra/vault/plugins/."
+# ── 1. Fail fast unless this is Vault Enterprise 2.1.1 or later ──────────────
+HEALTH=$(curl -s "${VAULT_ADDR}/v1/sys/health" || true)
+if [ -z "${HEALTH}" ]; then
+  echo "ERROR: Vault is not answering at ${VAULT_ADDR}. Start it with: cd infra && docker compose up -d vault"
   exit 1
 fi
+VAULT_VERSION_RAW=$(echo "${HEALTH}" | jq -r '.version // empty')
+VAULT_ENTERPRISE=$(echo "${HEALTH}" | jq -r '.enterprise // false')
+VAULT_VERSION="${VAULT_VERSION_RAW%%+*}"
+VAULT_VERSION="${VAULT_VERSION%%-*}"
+case "${VAULT_VERSION_RAW}" in *+ent*) VAULT_ENTERPRISE=true ;; esac
 
-# ── 2. Compute the SHA256 of the plugin binary (Vault uses it for registration)
-PLUGIN_SHA=$(docker exec vva-vault sha256sum "/vault/plugins/${PLUGIN_BIN_NAME}" | awk '{print $1}')
-echo "[bootstrap] Plugin SHA256: ${PLUGIN_SHA}"
-
-# ── 3. Register the plugin in the catalog (idempotent: same SHA = no-op) ─────
-docker exec -e VAULT_TOKEN="${VAULT_TOKEN}" -e VAULT_ADDR="http://127.0.0.1:8200" vva-vault \
-  vault plugin register -sha256="${PLUGIN_SHA}" secret "${PLUGIN_BIN_NAME}" \
-  || true
-echo "[bootstrap] Plugin registered in catalog."
-
-# ── 4. Enable the secrets engine at verify-rar/ (idempotent) ─────────────────
-if ! docker exec -e VAULT_TOKEN="${VAULT_TOKEN}" -e VAULT_ADDR="http://127.0.0.1:8200" vva-vault \
-     vault secrets list -format=json | grep -q "\"${PLUGIN_MOUNT}/\""; then
-  docker exec -e VAULT_TOKEN="${VAULT_TOKEN}" -e VAULT_ADDR="http://127.0.0.1:8200" vva-vault \
-    vault secrets enable -path="${PLUGIN_MOUNT}" -plugin-name="${PLUGIN_BIN_NAME}" plugin
-  echo "[bootstrap] Secrets engine enabled at ${PLUGIN_MOUNT}/."
-else
-  echo "[bootstrap] Secrets engine already enabled at ${PLUGIN_MOUNT}/."
+if [ "${VAULT_ENTERPRISE}" != "true" ]; then
+  echo "ERROR: Vault at ${VAULT_ADDR} reports version '${VAULT_VERSION_RAW}', which is not Vault Enterprise."
+  echo "       This lab needs Vault Enterprise 2.1.1 or later (OAuth resource server profiles and"
+  echo "       the Agent Registry are Enterprise-only). Set VAULT_LICENSE in infra/.env, leave"
+  echo "       VAULT_IMAGE unset or point it at a hashicorp/vault-enterprise tag, then:"
+  echo "         cd infra && docker compose up -d --force-recreate vault"
+  exit 1
 fi
+LOWEST=$(printf '%s\n%s\n' "${MIN_VAULT_VERSION}" "${VAULT_VERSION}" | sort -V | head -n1)
+if [ "${LOWEST}" != "${MIN_VAULT_VERSION}" ]; then
+  echo "ERROR: Vault Enterprise ${VAULT_VERSION_RAW} is too old. This lab needs ${MIN_VAULT_VERSION} or later."
+  echo "       Set VAULT_IMAGE in infra/.env to a newer hashicorp/vault-enterprise tag and recreate the container."
+  exit 1
+fi
+echo "[bootstrap] Vault Enterprise ${VAULT_VERSION_RAW}: OK"
 
-# ── 5. Configure the Postgres connection the plugin will use to mint roles ───
-# Plugin schema (from path_config.go):
-#   name           Logical name; role.db_name references this
-#   connection_url Postgres DSN with {{username}} and {{password}} placeholders
-#                  (the plugin substitutes from the next two fields at connect
-#                  time, so they are never embedded in the stored URL string).
-#   username       Management user (must have CREATE ROLE)
-#   password       Management password (never returned via read)
-docker exec -e VAULT_TOKEN="${VAULT_TOKEN}" -e VAULT_ADDR="http://127.0.0.1:8200" vva-vault \
-  vault write "${PLUGIN_MOUNT}/config/db" \
-    name=healthcare \
-    connection_url="postgresql://{{username}}:{{password}}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}?sslmode=disable" \
-    username="${POSTGRES_ADMIN_USER}" \
-    password="${POSTGRES_ADMIN_PASSWORD}"
-echo "[bootstrap] Database connection written to ${PLUGIN_MOUNT}/config/db/healthcare."
+# ── 2. Resolve the agent subject and the clinicians ──────────────────────────
+AGENT_SUBJECT="${VAULT_AGENT_SUBJECT:-}"
+CLINICIANS="${VAULT_CLINICIAN_USER_IDS:-}"
+if [ -f "${VERIFY_OUTPUT}" ]; then
+  if [ -z "${AGENT_SUBJECT}" ]; then
+    AGENT_SUBJECT=$(jq -r '.agentSubject // empty' "${VERIFY_OUTPUT}")
+  fi
+  if [ -z "${CLINICIANS}" ]; then
+    CLINICIANS=$(jq -r '[.clinicians[]? | select(.userId != null and .userId != "") | "\(.userId):\(.username)"] | join(",")' "${VERIFY_OUTPUT}")
+  fi
+fi
+if [ -z "${AGENT_SUBJECT}" ]; then
+  echo "ERROR: no agent subject found."
+  echo "       Run the Verify bootstrap first (cd infra/verify && npm run bootstrap); it writes"
+  echo "       agentSubject to ${VERIFY_OUTPUT}. Or export VAULT_AGENT_SUBJECT=<sub of the agent's token>."
+  exit 1
+fi
+if [ -z "${CLINICIANS}" ]; then
+  echo "ERROR: no clinicians found."
+  echo "       Set VERIFY_CLINICIAN_USERNAMES in infra/verify/.env and re-run the Verify bootstrap,"
+  echo "       or export VAULT_CLINICIAN_USER_IDS=<verify-user-id>:<name>[,...]."
+  exit 1
+fi
+echo "[bootstrap] Agent subject: ${AGENT_SUBJECT}"
+echo "[bootstrap] Clinicians:    ${CLINICIANS}"
 
-# ── 6. JWT validation note (NO config/oauth-rs write -- the verify-rar plugin
-#       does NOT define that path) ─────────────────────────────────────────────
-#
-# The plugin reads JWT claims from one of two sources:
-#   - Vault Enterprise's OAuth-RS profile, which pre-validates the JWT in
-#     X-Vault-Token against the Verify JWKS and populates req.Auth.Identity.Claims.
-#   - The "claims" field in the POST body, populated by the workload after
-#     it decodes the OBO itself.
-#
-# Vault dev mode (the image this cookbook uses) is the OSS edition, which does
-# NOT have OAuth-RS profiles. The cookbook MCP server therefore decodes the
-# OBO itself and passes the claims in the request body. No Vault-side config
-# is required for JWT validation in this cookbook.
-echo "[bootstrap] JWT claims will be passed in the request body by the MCP server (Vault OSS path)."
+# ── 3. Resolve the Verify issuer and JWKS URI ────────────────────────────────
+# Read them from the tenant's discovery document so the issuer_id matches the
+# iss claim byte for byte. Fall back to the /oauth2 defaults if discovery is
+# unreachable from this host.
+DISCOVERY=$(curl -sf "${VERIFY_TENANT_URL}/oauth2/.well-known/openid-configuration" || true)
+if [ -n "${DISCOVERY}" ]; then
+  VERIFY_ISSUER="${VERIFY_ISSUER:-$(echo "${DISCOVERY}" | jq -r '.issuer // empty' 2>/dev/null || true)}"
+  VERIFY_JWKS_URI="${VERIFY_JWKS_URI:-$(echo "${DISCOVERY}" | jq -r '.jwks_uri // empty' 2>/dev/null || true)}"
+else
+  echo "[bootstrap] WARNING: could not read ${VERIFY_TENANT_URL}/oauth2/.well-known/openid-configuration; using /oauth2 defaults."
+fi
+VERIFY_ISSUER="${VERIFY_ISSUER:-${VERIFY_TENANT_URL}/oauth2}"
+VERIFY_JWKS_URI="${VERIFY_JWKS_URI:-${VERIFY_TENANT_URL}/oauth2/jwks}"
+echo "[bootstrap] Verify issuer: ${VERIFY_ISSUER}"
+echo "[bootstrap] Verify JWKS:   ${VERIFY_JWKS_URI}"
+echo ""
 
-# ── 7. Write the role definition with RAR mappings ────────────────────────────
-# Plugin schema (from path_roles.go in the verify-rar plugin source):
-#   db_name      -> the connection name written to config/db (here: "healthcare")
-#   max_ttl      -> hard cap on the ephemeral credential's lease
-#   rar_mappings -> map of "<RAR-type>|<RAR-action>" -> {grants:[...]}
-#                   each grant SQL gets {{name}} substituted with the
-#                   safely-quoted ephemeral user name at mint time.
-#
-# The plugin owns CREATE ROLE + DROP ROLE itself; do NOT pass
-# creation_statements or revocation_statements (those are Vault's stock
-# database engine fields, not this plugin's).
-#
-# Two RAR shapes are accepted, both granted the same healthcare_read_template
-# SQL role (the difference between them is the Verify access-policy step-up,
-# not the credential shape).
-# 'vault write' deserializes the rar_mappings string as a flat KV and Vault
-# then rejects it with "'' expected a map, got 'string'" because the value
-# is supposed to be a real JSON object, not a stringified one. POST to the
-# HTTP API directly via curl so the JSON body lands unmodified.
-#
-# We run curl from the host (not via docker exec) because the Vault Alpine
-# image does not ship curl in its PATH, and the Vault container's 8200
-# is already mapped to localhost:8200 by docker-compose. This requires curl
-# to be installed on the host (standard on Mac and Linux).
-curl -sf -X POST \
-  -H "X-Vault-Token: ${VAULT_TOKEN}" \
-  -H 'Content-Type: application/json' \
-  -d @- \
-  "${VAULT_ADDR}/v1/${PLUGIN_MOUNT}/roles/${PLUGIN_ROLE}" <<'EOF'
-{
-  "db_name": "healthcare",
-  "max_ttl": "300s",
-  "rar_mappings": {
-    "urn:smt:agent:healthcare|patient_read": {
-      "grants": ["GRANT healthcare_read_template TO \"{{name}}\""]
-    },
-    "urn:smt:agent:healthcare|patient_read_vip": {
-      "grants": ["GRANT healthcare_read_template TO \"{{name}}\""]
-    }
-  }
-}
-EOF
-echo "[bootstrap] Role ${PLUGIN_ROLE} written with 5-minute TTL."
-
-# ── 8. Ensure the KV v2 secrets engine is mounted at secret/ ─────────────────
-# Vault dev mode mounts KV v2 at secret/ by default, but the explicit check
-# makes this script work against a non-dev Vault as well.
-if ! docker exec -e VAULT_TOKEN="${VAULT_TOKEN}" -e VAULT_ADDR="http://127.0.0.1:8200" vva-vault \
-     vault secrets list -format=json | grep -q '"secret/"'; then
-  docker exec -e VAULT_TOKEN="${VAULT_TOKEN}" -e VAULT_ADDR="http://127.0.0.1:8200" vva-vault \
-    vault secrets enable -path=secret -version=2 kv
+# ── 4. Ensure the KV v2 secrets engine is mounted at secret/ ─────────────────
+# Vault dev mode mounts KV v2 at secret/ by default; the explicit check makes
+# this script work against a non-dev Vault as well.
+if ! vcli secrets list -format=json | jq -e 'has("secret/")' >/dev/null; then
+  vcli secrets enable -path=secret -version=2 kv
   echo "[bootstrap] KV v2 secrets engine enabled at secret/."
 else
   echo "[bootstrap] KV v2 secrets engine already enabled at secret/."
 fi
 
-# ── 9. Write the policy and create a token for the MCP server ────────────────
-docker cp "${INFRA_DIR}/vault/policies/healthcare-mcp.hcl" vva-vault:/tmp/healthcare-mcp.hcl
-docker exec -e VAULT_TOKEN="${VAULT_TOKEN}" -e VAULT_ADDR="http://127.0.0.1:8200" vva-vault \
-  vault policy write healthcare-mcp /tmp/healthcare-mcp.hcl
-echo "[bootstrap] Policy healthcare-mcp written."
+# ── 5. Enable the stock database secrets engine at database/ ─────────────────
+if ! vcli secrets list -format=json | jq -e --arg m "${DB_MOUNT}/" 'has($m)' >/dev/null; then
+  vcli secrets enable -path="${DB_MOUNT}" database
+  echo "[bootstrap] Database secrets engine enabled at ${DB_MOUNT}/."
+else
+  echo "[bootstrap] Database secrets engine already enabled at ${DB_MOUNT}/."
+fi
 
-MCP_TOKEN=$(docker exec -e VAULT_TOKEN="${VAULT_TOKEN}" -e VAULT_ADDR="http://127.0.0.1:8200" vva-vault \
-  vault token create -policy=healthcare-mcp -ttl=24h -format=json | jq -r .auth.client_token)
+# ── 6. Connection config. Vault connects as the Postgres admin user, which ───
+#       has CREATE ROLE. {{username}} and {{password}} are templated so the
+#       admin password is never embedded in the stored URL.
+vcli write "${DB_MOUNT}/config/${DB_CONNECTION}" \
+  plugin_name=postgresql-database-plugin \
+  connection_url="postgresql://{{username}}:{{password}}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}?sslmode=disable" \
+  allowed_roles="${ROLE_STANDARD},${ROLE_VIP}" \
+  username="${POSTGRES_ADMIN_USER}" \
+  password="${POSTGRES_ADMIN_PASSWORD}" >/dev/null
+echo "[bootstrap] Database connection ${DB_MOUNT}/config/${DB_CONNECTION} written."
+
+# ── 7. Two roles with identical SQL. They differ only in the path, and the ───
+#       path is what the RAR names. IBM Verify only puts the -vip path into an
+#       OBO after step-up MFA, so the second role is the VIP gate.
+write_role() {
+  local role="$1"
+  jq -n \
+    --arg db "${DB_CONNECTION}" \
+    '{
+      db_name: $db,
+      creation_statements: [
+        "CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '\''{{password}}'\'' VALID UNTIL '\''{{expiration}}'\'';",
+        "GRANT healthcare_read_template TO \"{{name}}\";"
+      ],
+      revocation_statements: [
+        "DROP ROLE IF EXISTS \"{{name}}\";"
+      ],
+      default_ttl: "300s",
+      max_ttl: "300s"
+    }' | vcli_json write "${DB_MOUNT}/roles/${role}" - >/dev/null
+  echo "[bootstrap] Role ${DB_MOUNT}/roles/${role} written (5-minute TTL)."
+}
+write_role "${ROLE_STANDARD}"
+write_role "${ROLE_VIP}"
+
+# ── 8. OAuth resource server profile: trust JWTs signed by IBM Verify ────────
+# No audiences: IBM Verify STS-issued tokens are not audience-restricted for
+# Vault. RAR stays required (optional_authorization_details defaults false).
+jq -n \
+  --arg iss "${VERIFY_ISSUER}" \
+  --arg jwks "${VERIFY_JWKS_URI}" \
+  --arg actor "${ACTOR_CLAIM}" \
+  '{
+    issuer_id: $iss,
+    use_jwks: true,
+    jwks_uri: $jwks,
+    user_claim: "sub",
+    actor_claim: $actor,
+    supported_algorithms: ["RS256"]
+  }' | vcli_json write "sys/config/oauth-resource-server/${OAUTH_PROFILE_NAME}" - >/dev/null
+echo "[bootstrap] OAuth resource server profile ${OAUTH_PROFILE_NAME} written (actor_claim ${ACTOR_CLAIM})."
+
+PROFILE_ISSUER=$(profile_issuer)
+if [ -z "${PROFILE_ISSUER}" ]; then
+  echo "ERROR: could not read back the issuer_id of profile ${OAUTH_PROFILE_NAME}."
+  exit 1
+fi
+
+# ── 9. Policies ──────────────────────────────────────────────────────────────
+for policy in healthcare-clinician healthcare-agent-ceiling healthcare-mcp; do
+  vcli_json policy write "${policy}" - < "${SCRIPT_DIR}/policies/${policy}.hcl" >/dev/null
+  echo "[bootstrap] Policy ${policy} written."
+done
+
+# ── 10. Agent identity: entity, alias, Agent Registry record ─────────────────
+AGENT_ENTITY_ID=$(ensure_entity "${AGENT_ENTITY_NAME}" "${AGENT_SUBJECT}")
+ensure_alias "${AGENT_ENTITY_ID}" "${AGENT_SUBJECT}" "${PROFILE_ISSUER}"
+
+REGISTRY_BODY=$(jq -n \
+  --arg dn "${AGENT_DISPLAY_NAME}" \
+  --arg eid "${AGENT_ENTITY_ID}" \
+  --arg ceiling "${CEILING_POLICY}" \
+  '{
+    display_name: $dn,
+    entity_id: $eid,
+    description: "mcp-verify-vault healthcare agent (IBM Verify client_credentials identity)",
+    ceiling_policies: [$ceiling]
+  }')
+# Upsert: the documented read is by entity id, and agent-registry/register
+# updates the record in place when it is given the existing record's id.
+EXISTING_REG_ID=$(vcli read -format=json "agent-registry/registration/entity-id/${AGENT_ENTITY_ID}" 2>/dev/null | jq -r '.data.id // empty' || true)
+if [ -n "${EXISTING_REG_ID}" ]; then
+  echo "${REGISTRY_BODY}" | jq --arg id "${EXISTING_REG_ID}" '. + {id: $id}' | vcli_json write agent-registry/register - >/dev/null
+  echo "[bootstrap] Agent Registry record ${AGENT_DISPLAY_NAME} updated (ceiling ${CEILING_POLICY})."
+else
+  echo "${REGISTRY_BODY}" | vcli_json write agent-registry/register - >/dev/null
+  echo "[bootstrap] Agent Registry record ${AGENT_DISPLAY_NAME} created (ceiling ${CEILING_POLICY})."
+fi
+
+# ── 11. Human identities: one entity + alias + policy per clinician ──────────
+IFS=',' read -r -a CLINICIAN_LIST <<< "${CLINICIANS}"
+for entry in "${CLINICIAN_LIST[@]}"; do
+  entry="$(echo "${entry}" | xargs)"
+  [ -z "${entry}" ] && continue
+  user_id="${entry%%:*}"
+  name="${entry#*:}"
+  [ "${name}" = "${entry}" ] && name="${user_id}"
+  add_clinician "${user_id}" "${name}"
+done
+
+# ── 12. Service token for the MCP server ─────────────────────────────────────
+MCP_TOKEN=$(vcli token create -policy=healthcare-mcp -ttl=24h -format=json | jq -r .auth.client_token)
 echo ""
 echo "==============================================================="
 echo " MCP server Vault token (24h TTL, policy healthcare-mcp):"
 echo "   ${MCP_TOKEN}"
 echo ""
 echo " Put this in mcp-server/.env as VAULT_TOKEN=..."
+echo " It reads two KV secrets and revokes leases. It cannot read"
+echo " database credentials; those need a clinician OBO JWT."
 echo "==============================================================="

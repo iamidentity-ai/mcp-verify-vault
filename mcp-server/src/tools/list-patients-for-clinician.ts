@@ -1,4 +1,4 @@
-import type { MintedCred, MintCredOptions } from '../vault/verify-rar-client.js';
+import type { MintedCred, MintCredOptions } from '../vault/vault-client.js';
 import type { runAsEphemeralRole as RunFn } from '../db/pool.js';
 import type { exchangeToken as ExchangeTokenFn } from '../verify/token-exchange.js';
 
@@ -26,7 +26,8 @@ export interface ListPatientsResult {
 /**
  * Return all patients on a clinician's active panel.
  *
- * Runs under the patient_read RAR (no step-up MFA). VIP patients are
+ * Runs on the standard database role, database/creds/healthcare-records
+ * (no step-up MFA). VIP patients are
  * included in the list with their vip_flag set; the agent's system prompt
  * instructs it not to display the VIP record details in the list view.
  * Full chart access for a VIP patient requires a separate get_patient_record
@@ -39,8 +40,7 @@ export async function listPatientsForClinician(opts: ListPatientsForClinicianOpt
   const { clinicianUpn, claims, mintCred, runAsEphemeralRole } = opts;
 
   const cred = await mintCred({
-    rarType: 'urn:smt:agent:healthcare',
-    rarAction: 'patient_read',
+    vip: false,
     claims,
     exchangeToken: opts.exchangeToken ?? (await import('../verify/token-exchange.js')).exchangeToken,
   });

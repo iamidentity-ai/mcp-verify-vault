@@ -6,12 +6,14 @@
  *   POST /mcp   -> real MCP-protocol Streamable HTTP, what the AgentCore agent connects to
  *
  * On every tool call the bearer in Authorization is the RFC 8693 subject_token.
- * Token Exchange (with a healthcare-flavored RAR) issues an OBO. The OBO is
- * presented directly to Vault as the X-Vault-Token; Vault's OAuth-RS profile
- * validates it against the Verify JWKS, the verify-rar plugin matches the RAR
- * against the role's rar_mappings, and Vault mints a 5-minute Postgres role.
+ * The agent's own client_credentials token is the actor_token. Token Exchange
+ * with a vault:path_access RAR issues an OBO JWT. The OBO is presented
+ * directly to Vault as the X-Vault-Token; Vault's OAuth resource server
+ * profile validates it against the Verify JWKS, resolves the clinician and
+ * the agent to entities, checks agent ceiling policy, clinician policy, and
+ * RAR, and the stock database secrets engine mints a 5-minute Postgres role.
  * The MCP server connects as that ephemeral role, runs the SQL, and revokes
- * the lease.
+ * the lease with its own service token.
  */
 
 import 'dotenv/config';
@@ -22,7 +24,7 @@ import { z } from 'zod';
 import { getPatientRecord } from './tools/get-patient-record.js';
 import { listPatientsForClinician } from './tools/list-patients-for-clinician.js';
 import { exchangeToken } from './verify/token-exchange.js';
-import { mintCred, revokeLease } from './vault/verify-rar-client.js';
+import { mintCred, revokeLease } from './vault/vault-client.js';
 import { runAsEphemeralRole } from './db/pool.js';
 
 const PORT = Number(process.env.PORT ?? 3012);
@@ -38,11 +40,13 @@ app.get('/healthz', (_req: Request, res: Response) => {
 // ── Shared dispatcher both transports call ───────────────────────────────────
 async function dispatchTool(toolName: string, args: Record<string, unknown>, bearer: string) {
   const claims = { access_token: bearer };
-  let trackedLeaseId: string | undefined;
+  // Every lease minted during this call is revoked in the finally block (the
+  // VIP path mints two: discovery + step-up).
+  const trackedLeaseIds: string[] = [];
 
-  const trackingMintCred = async (mc: { rarType: string; rarAction: string; patientMrn?: string }) => {
-    const cred = await mintCred({ ...mc, claims, exchangeToken });
-    trackedLeaseId = cred.leaseId;
+  const trackingMintCred = async (mc: { vip: boolean; patientMrn?: string }) => {
+    const cred = await mintCred({ vip: mc.vip, patientMrn: mc.patientMrn, claims, exchangeToken });
+    trackedLeaseIds.push(cred.leaseId);
     return cred;
   };
 
@@ -71,8 +75,8 @@ async function dispatchTool(toolName: string, args: Record<string, unknown>, bea
       }
     }
   } finally {
-    if (trackedLeaseId) {
-      try { await revokeLease(trackedLeaseId); }
+    for (const leaseId of trackedLeaseIds) {
+      try { await revokeLease(leaseId); }
       catch (e) { console.warn(`[${SERVICE}] best-effort lease revoke failed:`, (e as Error).message); }
     }
   }

@@ -27,18 +27,27 @@ This is the first guarantee in the chain: no anonymous calls. A request that arr
 The relevant lines from `mcp-server/src/tools/get-patient-record.ts`:
 
 ```ts
-// VIP patients trigger the policy's ACTION_MFA_ALWAYS rule.
-// The RAR is what Verify's CELX rule matches against.
 const vipCred = await mintCred({
-  rarType:   'urn:smt:agent:healthcare',
-  rarAction: 'patient_read_vip',
+  vip: true,
   patientMrn: mrn,
   claims,
-  exchangeToken,
+  exchangeToken: opts.exchangeToken ?? (await import('../verify/token-exchange.js')).exchangeToken,
 });
 ```
 
-The MCP server does not decide whether step-up MFA fires. It *declares* the action it is about to perform (read a VIP patient's chart, by MRN) and lets Verify's access policy decide. The CELX rule in `infra/verify/bootstrap-verify.ts` matches `patient_read_vip` and fires `ACTION_MFA_ALWAYS`; non-VIP reads use a different action verb (`patient_read`) and get `ACTION_ALLOW` with no push.
+And the RAR `mintCred` builds from that flag, in `mcp-server/src/vault/vault-client.ts`:
+
+```ts
+export function buildRar(vip: boolean): RarEntry {
+  return {
+    type: RAR_TYPE,
+    path: `${dbMount()}/creds/${roleFor(vip)}`,
+    capabilities: ['read'],
+  };
+}
+```
+
+The MCP server does not decide whether step-up MFA fires. It *declares* the Vault path it is about to read (`database/creds/healthcare-records-vip` for a VIP chart) and lets Verify's access policy decide. The CELX rule in `infra/verify/bootstrap-verify.ts` matches `type == "vault:path_access"` with that path and fires `ACTION_MFA_ALWAYS`; non-VIP reads name `database/creds/healthcare-records` and get `ACTION_ALLOW` with no push. The MRN is passed only for the MCP server's own log line; the `vault:path_access` type has no room for it.
 
 This is the second guarantee: declared intent, not asserted authority. The RAR is the MCP server's *request* for permission, not its claim that it already has permission. Verify is the only entity that can grant the request.
 
@@ -58,21 +67,23 @@ The non-obvious part. The relevant block from `mcp-server/src/verify/token-excha
 
 The same RAR object is sent on both legs. IBM Verify is the only place that ever signs `authorization_details` into a JWT; the MCP server's role is to construct the RAR and re-submit it on the second leg. Re-attaching the RAR on the `jwt_bearer` leg is non-obvious — Verify does not propagate `authorization_details` through automatically, and an early version of this code missed that — so the included `token-exchange.test.ts` has vitest coverage for the path. The full helper code is in the same file: `triggerOAuthMfaPush`, `pollOAuthMfaStatus`, and `exchangeMfaAssertionWithRAR`.
 
-This is the third guarantee: policy-attested attribution. Whatever RAR appears in the resulting OBO JWT was approved by IBM Verify's policy engine, not asserted by the MCP server. Vault's verify-rar plugin validates the JWT signature before it matches the RAR; a forged RAR would not survive the signature check.
+Both legs also carry the agent's own access token as `actor_token`, so the OBO names the agent (at `actor-token.sub`) as well as the clinician.
+
+This is the third guarantee: policy-attested attribution. Whatever RAR appears in the resulting OBO JWT was approved by IBM Verify's policy engine, not asserted by the MCP server. Vault validates the JWT signature before it evaluates the RAR; a forged RAR would not survive the signature check.
 
 ## 4. The MCP server presents the OBO directly to Vault
 
-After the OBO arrives, the MCP server passes it to Vault as the `X-Vault-Token`:
+After the OBO arrives, the MCP server passes it to Vault as the `X-Vault-Token`, from `mcp-server/src/vault/vault-client.ts`:
 
 ```ts
-const res = await fetch(`${VAULT_ADDR}/v1/verify-rar/creds/${role}`, {
-  method: 'POST',
-  headers: { 'X-Vault-Token': obo, 'Content-Type': 'application/json' },
-  body: JSON.stringify({ claims }),
+// A plain read. The OBO JWT is the Vault token; there is no request body.
+const res = await fetch(`${vaultAddr()}/v1/${path}`, {
+  method: 'GET',
+  headers: { 'X-Vault-Token': obo },
 });
 ```
 
-The OBO is *its own* Vault credential. Vault's verify-rar plugin validates the OBO JWT against the IBM Verify JWKS, finds the embedded `authorization_details`, walks the role's `rar_mappings`, and matches. If the match succeeds, the plugin mints a fresh PostgreSQL role with a 5-minute lease and returns the role's username/password to the MCP server. If the match fails (RAR shape the role does not allow, expired JWT, bad signature), Vault returns `403`.
+The OBO is *its own* Vault credential. Vault's OAuth resource server profile validates the OBO JWT against the IBM Verify JWKS, resolves `sub` to the clinician's entity and `actor-token.sub` to the agent's entity (which must be in the Agent Registry), and allows the read only if the agent's ceiling policy, the clinician's policy, and the embedded `authorization_details` all permit it. If they do, the stock database secrets engine mints a fresh PostgreSQL role with a 5-minute lease and returns the username and password. If not, Vault returns `403` with `RAR_NO_MATCH`, `CEILING_POLICY_DENIED`, or `no alias found`, which `explainVaultError` turns into a message that says which link failed.
 
 This is what makes the entire chain "policy enforced at every hop" rather than "policy enforced once at the front door." Even if a sophisticated attacker convinced the MCP server to skip the Verify step, they would still need a valid Verify-signed OBO to get a database credential out of Vault.
 
@@ -91,7 +102,7 @@ try {
 }
 ```
 
-`revokeLease()` calls `POST /v1/sys/leases/revoke`, which immediately drops the ephemeral PostgreSQL role. Vault audit records both the mint and the revoke, joined by the lease id. PostgreSQL records the SQL statement under the ephemeral role's name. A SIEM joining on the OBO `jti` reassembles the chain end-to-end.
+`revokeLease()` calls `PUT /v1/sys/leases/revoke` with the MCP server's service token, which immediately drops the ephemeral PostgreSQL role. Vault audit records both the mint and the revoke, joined by the lease id. PostgreSQL records the SQL statement under the ephemeral role's name. A SIEM joining on the OBO `jti` reassembles the chain end-to-end.
 
 This is the final guarantee: no credential outlives the operation it was minted for. The 5-minute TTL is a backstop; the explicit revoke is the primary mechanism.
 

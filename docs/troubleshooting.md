@@ -8,12 +8,19 @@ The entries below are ordered roughly by the order in which you encounter them d
 2.  [`uvicorn` command not found after `pip install -e .`](#2-uvicorn-command-not-found-after-pip-install--e-)
 3.  [Agent returns `401 missing_bearer`](#3-agent-returns-401-missing_bearer)
 4.  [Agent returns `500` with `mcp.client.streamable_http: ConnectError`](#4-agent-returns-500-with-mcp-clientstreamable_http-connecterror)
-5.  [HashiCorp Vault returns 403 on `verify-rar/creds/<role>`](#5-hashicorp-vault-returns-403-on-verify-rarcredsrole)
+5.  [HashiCorp Vault refuses the OBO on `database/creds/<role>`](#5-hashicorp-vault-refuses-the-obo-on-databasecredsrole)
+    *   [5a. Vault is the OSS image, or the license is missing](#5a-vault-is-the-oss-image-or-the-license-is-missing)
+    *   [5b. `no alias found`](#5b-no-alias-found)
+    *   [5c. The agent is not in the Agent Registry](#5c-the-agent-is-not-in-the-agent-registry)
+    *   [5d. `RAR_NO_MATCH`](#5d-rar_no_match)
+    *   [5e. `CEILING_POLICY_DENIED`](#5e-ceiling_policy_denied)
+    *   [5f. Actor claim mismatch, and how to inspect the OBO claims](#5f-actor-claim-mismatch-and-how-to-inspect-the-obo-claims)
 6.  [IBM Verify Token Exchange returns `scope: mfa_challenge` instead of an OBO](#6-ibm-verify-token-exchange-returns-scope-mfa_challenge-instead-of-an-obo)
 7.  [Token Exchange returns CSIAQ0158E "authorization_grant of type user_code does not exist or is invalid"](#7-token-exchange-returns-csiaq0158e-authorization_grant-of-type-user_code-does-not-exist-or-is-invalid)
 8.  [VIP read fails with `mfa_no_factor`](#8-vip-read-fails-with-mfa_no_factor-user-has-no-registered-userpresence-factor)
 9.  [VIP read fails with `mfa_denied`](#9-vip-read-fails-with-mfa_denied)
 10. [VIP read fails with `mfa_timeout`](#10-vip-read-fails-with-mfa_timeout)
+11. [Token Exchange rejects the actor token](#11-token-exchange-rejects-the-actor-token)
 
 * * *
 
@@ -83,19 +90,111 @@ Should return `{"status":"ok","service":"vva-mcp-server"}`. If you get connectio
 
 * * *
 
-## 5\. HashiCorp Vault returns 403 on `verify-rar/creds/<role>`
+## 5\. HashiCorp Vault refuses the OBO on `database/creds/<role>`
 
-**Symptom.** The MCP server logs `Vault: permission denied` when it POSTs to `verify-rar/creds/healthcare-records`, even though the `VAULT_TOKEN` you copied from the bootstrap looks fine. The Vault CLI command `vault read verify-rar/creds/healthcare-records` works without complaint when run as the same token.
+**Symptom.** A tool call fails and the MCP server log shows a `vault_creds_denied` line, with an error from `src/vault/vault-client.ts` such as `Vault RAR_NO_MATCH on database/creds/healthcare-records`, `Vault CEILING_POLICY_DENIED`, `Vault could not map the OBO JWT to an entity ("no alias found")`, or `Vault denied ... (403)`.
 
-**Diagnosis.** This is the subtle one. The verify-rar plugin path is registered with HashiCorp Vault for both `ReadOperation` and `UpdateOperation`. Vault's HTTP layer does not deserialize a JSON request body on a GET, so the plugin's read handler cannot accept the OBO. Workloads have to POST, and POST corresponds to the `update` capability in Vault, not `read`. If your policy grants only `read` on this path, the CLI test passes (it uses the read path) but the workload POST fails with 403 (it needs `update`).
+**Diagnosis.** The MCP server reads the credential with a plain `GET /v1/database/creds/<role>` and the OBO JWT as `X-Vault-Token`. Vault validates the JWT against the `verify` OAuth resource server profile, resolves the clinician from `sub` and the agent from `actor-token.sub`, and then requires the agent's ceiling policy, the clinician's policy, and the token's RAR to all allow the read. Each failure below breaks one link of that chain. The MCP server maps the error codes it recognizes to the messages above; the subsections tell you which link and how to fix it.
 
-**Fix.** The included `healthcare-mcp.hcl` policy grants both capabilities, so the cookbook works out of the box. If you ever write your own policy for a similar plugin, grant both:
+**Fix.** Find the subsection that matches the message. If none does, turn on claim logging ([5f](#5f-actor-claim-mismatch-and-how-to-inspect-the-obo-claims)) and compare the claims against what the Vault bootstrap configured.
 
-```hcl
-path "verify-rar/creds/healthcare-records" {
-  capabilities = ["read", "update"]
-}
+### 5a. Vault is the OSS image, or the license is missing
+
+**Symptom.** `bash infra/vault/bootstrap-vault.sh` stops at its first check with `ERROR: Vault ... is not Vault Enterprise` or `... is too old`. Or `docker compose up` prints `required variable VAULT_LICENSE is missing a value`. Or the `vva-vault` container exits seconds after it starts.
+
+**Diagnosis.** OAuth resource server profiles, the Agent Registry, and RAR evaluation exist only in Vault Enterprise 2.1.0 and later (this lab requires 2.1.1+). The community `hashicorp/vault` image answers those paths with 404, and an Enterprise image without a valid license will not start.
+
+**Fix.** Put your license string in `infra/.env` as `VAULT_LICENSE=...`. Leave `VAULT_IMAGE` unset, or point it at a `hashicorp/vault-enterprise` tag at 2.1.1 or later. Then recreate the container and confirm the edition:
+
+```bash
+cd infra && docker compose up -d --force-recreate vault
+curl -s http://127.0.0.1:8200/v1/sys/health | jq '{version, enterprise}'
 ```
+
+Expected: a `version` ending in `+ent` and `"enterprise": true`. `docker logs vva-vault` shows license errors if the string is wrong or expired. Dev mode is in-memory, so after a recreate re-run the KV step from [Configure IBM Verify](./verify-setup.md), the Verify bootstrap, and the Vault bootstrap.
+
+### 5b. `no alias found`
+
+**Symptom.** `Vault could not map the OBO JWT to an entity ... ("no alias found")`.
+
+**Diagnosis.** Vault found no entity alias for the JWT's `sub` (the clinician) or for its `actor-token.sub` (the agent), on the profile's issuer. Three causes, most common first:
+
+1.  You signed in as a clinician whose Verify user id has no Vault entity. Only the usernames in `VERIFY_CLINICIAN_USERNAMES` got one.
+2.  The agent's token `sub` changed (for example after `npm run rollback` and a fresh Verify bootstrap), and the Vault alias still points at the old one.
+3.  An alias was written without `issuer`, or with an issuer that does not match the profile's `issuer_id`. HashiCorp documents that a missing `issuer` fails exactly this way.
+
+**Fix.** For cause 1, add the clinician:
+
+```bash
+bash infra/vault/add-clinician.sh <verify-user-id> <name>
+```
+
+For cause 2, re-run `cd infra/verify && npm run bootstrap` (it re-reads the agent's `sub` into `verify-output.json`), then `bash infra/vault/bootstrap-vault.sh`. For cause 3, compare the issuer on the profile with the aliases:
+
+```bash
+docker exec -e VAULT_TOKEN=vva-dev-root-token vva-vault \
+  vault read -format=json sys/config/oauth-resource-server/verify | jq -r .data.issuer_id
+docker exec -e VAULT_TOKEN=vva-dev-root-token vva-vault \
+  vault read -format=json identity/entity/name/vva-healthcare-agent | jq .data.aliases
+```
+
+Expected: every alias the bootstrap created is bound to the same issuer as the profile, and the alias names match the `sub` and `actor-token.sub` values you see with [5f](#5f-actor-claim-mismatch-and-how-to-inspect-the-obo-claims).
+
+### 5c. The agent is not in the Agent Registry
+
+**Symptom.** Vault returns 403 (the MCP server reports `Vault denied ... (403)`) even though both aliases exist.
+
+**Diagnosis.** An entity with no Agent Registry record cannot authenticate with an OAuth JWT. The registry record is also where the ceiling policy is attached.
+
+**Fix.** Check the record, and re-run the bootstrap if it is missing or points at a different entity id:
+
+```bash
+docker exec -e VAULT_TOKEN=vva-dev-root-token vva-vault \
+  vault read agent-registry/registration/display-name/vva-healthcare-agent
+```
+
+Expected: a record whose `entity_id` matches `vault read -field=id identity/entity/name/vva-healthcare-agent` and whose `ceiling_policies` include `healthcare-agent-ceiling`.
+
+### 5d. `RAR_NO_MATCH`
+
+**Symptom.** `Vault RAR_NO_MATCH on database/creds/<role>`.
+
+**Diagnosis.** The OBO carries no `authorization_details` entry of type `vault:path_access` whose `path` and `capabilities` cover this read. Causes:
+
+*   The `vault:path_access` authorization detail type is not registered in IBM Verify, so Verify dropped the RAR (see [Configure IBM Verify](./verify-setup.md#register-the-vaultpath_access-authorization-detail-type)).
+*   The Token Exchange app does not allow that type. Re-run the Verify bootstrap; it updates the app in place.
+*   On the VIP path, the second-leg `jwt_bearer` call did not re-send `authorization_details` (see [#6](#6-ibm-verify-token-exchange-returns-scope-mfa_challenge-instead-of-an-obo)). The included code does this; check it if you forked it.
+*   You changed `VAULT_DB_MOUNT`, `VAULT_ROLE`, or `VAULT_VIP_ROLE` in `mcp-server/.env` so the RAR names a different path from the one the MCP server reads.
+
+**Fix.** Turn on claim logging ([5f](#5f-actor-claim-mismatch-and-how-to-inspect-the-obo-claims)) and look at `authorization_details`. Expected: one entry, `{"type":"vault:path_access","path":"database/creds/healthcare-records","capabilities":["read"]}` (or the `-vip` path). Fix whichever side does not match.
+
+### 5e. `CEILING_POLICY_DENIED`
+
+**Symptom.** `Vault CEILING_POLICY_DENIED on database/creds/<role>`.
+
+**Diagnosis.** The agent's ceiling policy does not allow the path. In this lab `healthcare-agent-ceiling` allows `read` on both database roles, so this means the policy was edited, the registry record lists a different ceiling, or the MCP server asked for a path outside the two roles.
+
+**Fix.** Re-run `bash infra/vault/bootstrap-vault.sh`; it rewrites the policy and the registry record. Then check:
+
+```bash
+docker exec -e VAULT_TOKEN=vva-dev-root-token vva-vault vault policy read healthcare-agent-ceiling
+```
+
+Expected: `read` on `database/creds/healthcare-records` and `database/creds/healthcare-records-vip`.
+
+### 5f. Actor claim mismatch, and how to inspect the OBO claims
+
+**Symptom.** `no alias found` or a 403 even though the agent alias, the registry record, and the clinician alias all look right.
+
+**Diagnosis.** Vault reads the actor from the claim named by the profile's `actor_claim`, which this lab sets to `actor-token.sub` (from `VAULT_OAUTH_ACTOR_CLAIM`, following HashiCorp's IBM Verify guide). If your tenant puts the actor somewhere else, for example the RFC 8693 `act.sub`, Vault sees no actor. This is also the claim to check first if only the VIP path fails: that OBO comes from the second-leg `jwt_bearer` call, and the actor has to survive that leg too.
+
+**Fix.** Log the claims of each OBO. In `mcp-server/.env` set:
+
+```bash
+MCP_DEBUG_OBO=1
+```
+
+Restart the MCP server and repeat the call. Each call logs one line with `"event":"obo_claims_debug"` holding the decoded claims (never the token). Expected: `sub` is the clinician's Verify user id, `actor-token.sub` (or wherever your tenant put it) is the agent's `sub` from `verify-output.json`, `iss` equals the profile's `issuer_id`, and `authorization_details` holds the `vault:path_access` entry. If the actor sits under a different claim, set `VAULT_OAUTH_ACTOR_CLAIM` in `infra/.env` (for example `act.sub`) and re-run `bash infra/vault/bootstrap-vault.sh`. Turn `MCP_DEBUG_OBO` off again when you are done.
 
 * * *
 
@@ -114,7 +213,7 @@ The result of that second leg is a real OBO with the RAR baked in.
 
 **Fix.** The included `mcp-server/src/verify/token-exchange.ts` already implements this two-leg flow. If you see the `mfa_challenge` log line, the next several lines should show `polling MFA assertion (attempt 1)... (attempt 2)... approved`. If you do not see those, the polling helper is not being invoked; the most likely cause is a mismatched code copy from an earlier reference that lacked the helper. Pull from the cookbook's `main` branch.
 
-A common related symptom: if you forget to re-send `authorization_details` on the second-leg `jwt_bearer` call, the OBO comes back without a RAR and HashiCorp Vault returns `no rar_mapping match` on the next step. The cookbook handles this; flag it if you ever fork the code.
+A common related symptom: if you forget to re-send `authorization_details` on the second-leg `jwt_bearer` call, the OBO comes back without a RAR and HashiCorp Vault answers `RAR_NO_MATCH` on the next step ([5d](#5d-rar_no_match)). The cookbook handles this; flag it if you ever fork the code.
 
 * * *
 
@@ -194,9 +293,19 @@ Restart the MCP server (`npm run dev`) for the new value to take effect.
 
 * * *
 
+## 11\. Token Exchange rejects the actor token
+
+**Symptom.** Every tool call fails with `Leg 1 token exchange failed: 400 ...` and the Verify error mentions the actor token, `may_act`, or delegation. Or the MCP server log shows `Agent actor token (client_credentials) failed`.
+
+**Diagnosis.** The Token Exchange app requires an actor token (`actorTokenRequired: true`). The MCP server mints it with `client_credentials` on the `vva-healthcare-agent` app and sends it with `actor_token_type` set to the access token URN. Three things can break: the agent credentials (`VERIFY_AGENT_CLIENT_ID` in `mcp-server/.env`, the secret at `secret/data/VERIFY_AGENT_CLIENT_SECRET`), the TE app's allowed actor token types, or Verify's default `may_act` check. That check compares the actor with the `may_act` claim the UI app puts in the clinician's token, which names the agent's client id; a clinician token minted before the UI app was updated has no `may_act`.
+
+**Fix.** Confirm `VERIFY_AGENT_CLIENT_ID` matches `agentClientId` in `infra/verify/verify-output.json`. Mint a fresh clinician token (`bash scripts/get-clinician-token.sh`) so it carries `may_act`. If the error persists, re-run the Verify bootstrap so the apps are updated in place. As a last resort for a tenant whose `may_act` check does not accept a client_credentials actor, set `VERIFY_TE_SKIP_MAY_ACT_VALIDATION=true` in `infra/verify/.env` and re-run the Verify bootstrap; that sets `skipDefaultMayActValidation` on the TE app, and Vault's Agent Registry and ceiling policy still bound what the agent can do.
+
+* * *
+
 ## What you just did
 
-You read the ten common gotchas and you know how to diagnose each one from its first observed symptom. Most of these took someone an hour to discover the first time and ten minutes to fix once they knew where to look. Save yourself the hour.
+You read the common gotchas and you know how to diagnose each one from its first observed symptom. Most of these took someone an hour to discover the first time and ten minutes to fix once they knew where to look. Save yourself the hour.
 
 ## What you'll do next
 

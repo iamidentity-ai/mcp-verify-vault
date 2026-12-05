@@ -5,8 +5,8 @@
 
 \connect healthcare
 
--- Dedicated schema for clinical data so the verify-rar Postgres role
--- can be scoped to it without granting the public schema.
+-- Dedicated schema for clinical data so the ephemeral Postgres roles Vault
+-- mints can be scoped to it without granting the public schema.
 CREATE SCHEMA IF NOT EXISTS clinical;
 
 -- ── clinicians ───────────────────────────────────────────────────────────────
@@ -36,9 +36,10 @@ CREATE TABLE IF NOT EXISTS clinical.visits (
   notes         TEXT NOT NULL
 );
 
--- ── Read role used by the verify-rar plugin's role definition ────────────────
--- The plugin creates ephemeral roles that inherit this; the ephemeral role
--- gets SELECT on the clinical schema, and nothing else.
+-- ── Read role used by the Vault database roles ───────────────────────────────
+-- Vault's database secrets engine (roles healthcare-records and
+-- healthcare-records-vip) creates ephemeral LOGIN roles and GRANTs them this
+-- role; the ephemeral role gets SELECT on the clinical schema, and nothing else.
 CREATE ROLE healthcare_read_template NOLOGIN;
 GRANT USAGE ON SCHEMA clinical TO healthcare_read_template;
 GRANT SELECT ON ALL TABLES IN SCHEMA clinical TO healthcare_read_template;

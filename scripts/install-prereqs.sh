@@ -14,7 +14,8 @@
 #   * An IBM Verify tenant or admin API client
 #   * An Anthropic API key (or whichever LLM provider you swap to)
 #   * The IBM Verify mobile app on your phone
-#   * The verify-rar plugin binary (email support@iamidentity.ai)
+#   * A HashiCorp Vault Enterprise license (2.1.1 or later; trial at
+#     https://www.hashicorp.com/products/vault/trial)
 #
 # Usage:
 #   bash scripts/install-prereqs.sh
@@ -109,7 +110,9 @@ You also need (see the README for the full prereq list):
   * An Anthropic API key from console.anthropic.com (set in agent/.env).
   * The IBM Verify mobile app + an enrolled push factor on your clinician
     test account.
-  * The verify-rar plugin binary (email support@iamidentity.ai).
+  * A HashiCorp Vault Enterprise license for Vault 2.1.1 or later
+    (set VAULT_LICENSE in infra/.env; trial at
+    https://www.hashicorp.com/products/vault/trial).
 
 Then start the cookbook at docs/architecture.md.
 EOF
