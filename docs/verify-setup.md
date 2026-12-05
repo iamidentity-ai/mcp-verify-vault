@@ -2,12 +2,12 @@
 
 IBM Verify is the policy decision point for every action the agent takes. Before any of the other pieces work you need these things on your tenant:
 
-*   an **authorization detail type** named `vault:path_access`, the Rich Authorization Request (RAR) shape Vault evaluates (one manual step in the Admin UI);
+*   an **authorization detail type** named `vault:path_access`, the Rich Authorization Request (RAR) shape Vault evaluates (the bootstrap creates it);
 *   a **custom attribute** that recognizes a RAR asking for the VIP database role;
 *   an **access policy** that triggers step-up MFA when that attribute is true;
 *   **three OIDC applications**: an agent identity app (client_credentials) whose token is the actor in every exchange, a UI app for clinician sign-in, and a Token Exchange app that issues the on-behalf-of (OBO) JWT Vault accepts.
 
-A small bootstrap script in `infra/verify/` creates everything except the authorization detail type once you give it admin credentials. It also looks up the Verify user id of each clinician and the token subject of the agent, which the Vault bootstrap needs next.
+A small bootstrap script in `infra/verify/` creates all of it once you give it admin credentials. It also looks up the Verify user id of each clinician and the token subject of the agent, which the Vault bootstrap needs next.
 
 This chapter assumes the Vault container is running ([Vault Deployment, Part 1](./vault-setup.md#part-1-bring-up-vault-enterprise-and-postgresql)); the bootstrap writes client secrets into Vault KV.
 
@@ -17,7 +17,8 @@ The bootstrap script calls the IBM Verify admin API. That API needs its own API 
 
 1.  Sign in to your IBM Verify Admin UI at `https://<your-tenant>.verify.ibm.com`.
 2.  Open **Security** -> **API**, click **Create API client**, and name it something like `mcp-verify-vault-admin`.
-3.  Under **Entitlements**, grant all six of the following. The bootstrap script touches custom attributes, access policies, OIDC apps, and per-app entitlement assignments, and looks up clinician user ids; each of those operations needs its own entitlement.
+3.  Under **Entitlements**, grant all seven of the following. The bootstrap script touches authorization detail types, custom attributes, access policies, OIDC apps, and per-app entitlement assignments, and looks up clinician user ids; each of those operations needs its own entitlement.
+    *   Manage authorization detail types (`manageAuthDetailTypes`)
     *   Manage access policies
     *   Manage application entitlements
     *   Manage application lifecycle
@@ -107,41 +108,13 @@ If the probe fails, three things to check, in order:
 
 1.  Did you copy the client secret correctly? Open the admin application in the UI, regenerate the secret if you are not sure, and put the new value into `.env`.
 2.  Is your tenant host correct? Run `curl -s https://<your-tenant>.verify.ibm.com/oauth2/.well-known/openid-configuration | head` and confirm you see a JSON document.
-3.  Does the admin client actually have the six entitlements (Manage access policies, Manage application entitlements, Manage application lifecycle, Manage attribute sources, Manage entitlements, Read users and groups)? Open the app in the UI, scroll to **Entitlements**, verify the list.
-
-## Register the vault:path_access authorization detail type
-
-Vault reads one RAR shape: `{"type":"vault:path_access","path":"<vault path>","capabilities":["read"]}`. IBM Verify only accepts and signs authorization details whose type is registered on the tenant, so register this one once. The Verify admin API spec this lab was checked against has no endpoint to create authorization detail types, so this is a manual step; the bootstrap prints the same instructions every time it runs.
-
-1.  In the Admin UI, open the page for **authorization detail types** (search the Admin UI for "authorization detail"; the menu location varies between tenant releases) and click **Add** (or **Create**).
-2.  Set **Type** to `vault:path_access`. The type name cannot be changed later.
-3.  Paste this JSON schema. It matches the schema in HashiCorp's IBM Verify guide, including `additionalProperties: false`, so no other fields can ride along:
-
-    ```json
-    {
-      "type": "object",
-      "required": ["type", "path", "capabilities"],
-      "additionalProperties": false,
-      "properties": {
-        "type": { "const": "vault:path_access" },
-        "path": { "type": "string", "pattern": "^[A-Za-z0-9._/:-]+$" },
-        "capabilities": {
-          "type": "array",
-          "uniqueItems": true,
-          "items": { "enum": ["read", "create", "update", "delete", "sudo", "list", "deny"] }
-        }
-      }
-    }
-    ```
-
-4.  For consent display choose **Inline HTML** and enter any short text, for example `Vault {ad.path}`.
-5.  Save.
-
-Expected: `vault:path_access` appears in the list of authorization detail types. The Token Exchange app the bootstrap creates allows only this type; if you skip this step, the app write fails (the bootstrap prints a hint) or Vault later answers `RAR_NO_MATCH`.
+3.  Does the admin client actually have the seven entitlements (Manage authorization detail types, Manage access policies, Manage application entitlements, Manage application lifecycle, Manage attribute sources, Manage entitlements, Read users and groups)? Open the app in the UI, scroll to **Entitlements**, verify the list.
 
 ## Run the bootstrap
 
 The bootstrap is idempotent. It checks for each object before creating it; running twice does not duplicate anything.
+
+The first thing it does is register the `vault:path_access` authorization detail type: it creates the type if it is missing and reports `unchanged` if the tenant already has the same schema. The type is tenant-wide, so if it already exists with a different schema (another demo on the same tenant may have registered it) the bootstrap prints both schemas and leaves it alone. Set `VERIFY_UPDATE_AUTH_DETAIL_TYPE=true` in `.env` to replace it. If the admin API client lacks the Manage authorization detail types entitlement, the bootstrap warns and carries on: the Token Exchange app only needs the type name, but Verify then does not validate the shape of the RAR.
 
 ```bash
 npm run bootstrap
@@ -150,10 +123,7 @@ npm run bootstrap
 Expected output (abridged):
 
 ```
---------------------------------------------------------------
- MANUAL STEP (once per tenant): authorization detail type vault:path_access
---------------------------------------------------------------
- ...
+[verify] authorization detail type vault:path_access: created
 [verify] attribute healthcareRarPresent created (id <attr-id>)
 [verify] policy HealthcareStepUp created (id <policy-id>)
 [verify] NOTE: API-created policies start in IDLE state. Open the policy in the Verify Admin UI, click Save, then Publish, so it transitions to ACTIVE before binding it to the TE app.
@@ -230,11 +200,11 @@ Expected:
 [rollback] Custom attribute healthcareRarPresent: DELETED
 ```
 
-Rollback does not delete your admin API client or the `vault:path_access` authorization detail type; you created both by hand and you keep using them. After a rollback and a fresh bootstrap the agent app has a new client id and its token a new `sub`, so re-run `bash infra/vault/bootstrap-vault.sh` too.
+Rollback does not delete your admin API client or the `vault:path_access` authorization detail type. You created the client by hand and you keep using it. The type is tenant-wide: any other app on the tenant that lists `vault:path_access` shares it, so it stays in place. After a rollback and a fresh bootstrap the agent app has a new client id and its token a new `sub`, so re-run `bash infra/vault/bootstrap-vault.sh` too.
 
 ## What you just did
 
-You created one admin client and the `vault:path_access` authorization detail type by hand, ran a probe that confirmed your credentials work, ran a bootstrap that created the custom attribute, the access policy, and the three OIDC applications, and you published the policy so it actually evaluates. You have a `verify-output.json` file holding the client ids, the agent's token subject, and your clinicians' user ids, and the Token Exchange and agent client secrets are in Vault KV (the MCP server fetches them from there at runtime).
+You created one admin client by hand, ran a probe that confirmed your credentials work, ran a bootstrap that registered the `vault:path_access` authorization detail type and created the custom attribute, the access policy, and the three OIDC applications, and you published the policy so it actually evaluates. You have a `verify-output.json` file holding the client ids, the agent's token subject, and your clinicians' user ids, and the Token Exchange and agent client secrets are in Vault KV (the MCP server fetches them from there at runtime).
 
 ## What you'll do next
 

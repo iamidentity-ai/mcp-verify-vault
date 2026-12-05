@@ -6,7 +6,8 @@
   "scripts": {
     "bootstrap": "tsx bootstrap-verify.ts",
     "rollback": "tsx bootstrap-verify.ts --rollback",
-    "probe": "tsx probe-verify.ts"
+    "probe": "tsx probe-verify.ts",
+    "test": "tsx --test auth-detail-type.test.ts"
   },
   "devDependencies": {
     "dotenv": "^16.4.0",

@@ -15,10 +15,10 @@
  *      exchange with a required actor token (the access policy bound) and
  *      reissues an OBO JWT that carries the RAR and the actor through to Vault.
  *
- * It does NOT create the vault:path_access authorization detail type. The
- * merged Verify OpenAPI spec this repo was checked against only exposes
- * read-only template endpoints for authorization detail types, so the script
- * prints the Admin UI steps instead (also in docs/verify-setup.md).
+ * Before the apps it upserts the vault:path_access authorization detail type
+ * (create if missing, "unchanged" if the schema matches, otherwise it prints
+ * the diff and leaves the tenant-wide type alone unless
+ * VERIFY_UPDATE_AUTH_DETAIL_TYPE=true). See auth-detail-type.ts.
  *
  * It also resolves the Verify user id of each clinician username in
  * VERIFY_CLINICIAN_USERNAMES, mints one agent token to learn the agent's
@@ -39,6 +39,7 @@ import 'dotenv/config';
 import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { loadAdminCreds } from './admin-creds.js';
+import { RAR_TYPE, upsertAuthDetailType, type Call } from './auth-detail-type.js';
 
 const TENANT  = required('VERIFY_TENANT_HOST');
 const UI_NAME = process.env.VERIFY_UI_APP_NAME || 'vva-healthcare-ui';
@@ -50,7 +51,6 @@ const BASE = `https://${TENANT}`;
 
 // Vault native agentic IAM: the RAR type Vault evaluates, and the database
 // role path that requires step-up MFA.
-const RAR_TYPE = 'vault:path_access';
 const VIP_PATH = process.env.VAULT_VIP_CREDS_PATH || 'database/creds/healthcare-records-vip';
 const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token';
 
@@ -130,12 +130,12 @@ async function api(method: string, path: string, token: string, body?: unknown) 
 }
 
 // If an app write is rejected because the authorization detail type does not
-// exist yet, say so; that step is manual (see printAuthDetailTypeInstructions).
+// exist yet, say so (the upsert in auth-detail-type.ts creates it).
 function hintOnError(text: string): void {
   if (/auth.?detail|path_access/i.test(text)) {
     console.error('');
     console.error(`[verify] HINT: this looks like the ${RAR_TYPE} authorization detail type is missing.`);
-    printAuthDetailTypeInstructions();
+    console.error('[verify]   The admin API client needs the manageAuthDetailTypes entitlement so the bootstrap can create it.');
   }
 }
 
@@ -841,37 +841,37 @@ async function resolveClinicians(token: string): Promise<Clinician[]> {
   return out;
 }
 
-// -- Manual step: the vault:path_access authorization detail type -------------
-function printAuthDetailTypeInstructions(): void {
-  const schema = {
-    type: 'object',
-    required: ['type', 'path', 'capabilities'],
-    additionalProperties: false,
-    properties: {
-      type: { const: RAR_TYPE },
-      path: { type: 'string', pattern: '^[A-Za-z0-9._/:-]+$' },
-      capabilities: {
-        type: 'array',
-        uniqueItems: true,
-        items: { enum: ['read', 'create', 'update', 'delete', 'sudo', 'list', 'deny'] },
-      },
-    },
-  };
-  console.log('');
-  console.log('--------------------------------------------------------------');
-  console.log(` MANUAL STEP (once per tenant): authorization detail type ${RAR_TYPE}`);
-  console.log('--------------------------------------------------------------');
-  console.log(' This script cannot create it (no create endpoint in the Verify');
-  console.log(' OpenAPI spec this repo was checked against). In the Admin UI,');
-  console.log(' create a custom authorization detail type:');
-  console.log(`   Type:    ${RAR_TYPE}`);
-  console.log('   Consent: Inline HTML (any short text)');
-  console.log('   Schema:');
-  for (const line of JSON.stringify(schema, null, 2).split('\n')) console.log(`     ${line}`);
-  console.log(' Full click path: docs/verify-setup.md, "Register the vault:path_access');
-  console.log(' authorization detail type".');
-  console.log('--------------------------------------------------------------');
-  console.log('');
+// -- Step 0: the vault:path_access authorization detail type -----------------
+// Non-fatal call wrapper: the upsert decides what a 403 or 404 means.
+const adtCall: Call = async (method, path, body) => {
+  const res = await fetch(`${BASE}${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${await adminTokenPromise}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json: any = null;
+  try { json = text ? JSON.parse(text) : null; } catch { /* non-JSON body */ }
+  return { status: res.status, json, text };
+};
+
+async function ensureAuthDetailType(): Promise<void> {
+  const r = await upsertAuthDetailType(adtCall, process.env.VERIFY_UPDATE_AUTH_DETAIL_TYPE === 'true');
+  if (r.action === 'skipped') {
+    console.log(`[verify] WARNING: could not read authorization detail types (${r.reason}).`);
+    console.log(`[verify]   The admin API client needs the manageAuthDetailTypes entitlement to create ${RAR_TYPE}.`);
+    console.log('[verify]   Continuing: the Token Exchange app only needs the type NAME in its allow list, but');
+    console.log('[verify]   without the type object Verify does not validate the RAR shape.');
+  } else if (r.action === 'differs') {
+    console.log(`[verify] authorization detail type ${RAR_TYPE} exists with a DIFFERENT schema; left unchanged.`);
+    console.log('[verify]   It is tenant-wide and other apps may rely on it. Live:');
+    console.log(JSON.stringify(r.live, null, 2));
+    console.log('[verify]   This lab wants:');
+    console.log(JSON.stringify(r.wanted, null, 2));
+    console.log('[verify]   Set VERIFY_UPDATE_AUTH_DETAIL_TYPE=true to replace it.');
+  } else {
+    console.log(`[verify] authorization detail type ${RAR_TYPE}: ${r.action}`);
+  }
 }
 
 // -- Rollback (delete) --------------------------------------------------------
@@ -894,18 +894,19 @@ async function rollback(token: string) {
     await api('DELETE', `/v1.0/attributes/${attrId}`, token);
     console.log(`[rollback] Custom attribute ${ATTR_NAME}: DELETED`);
   }
-  console.log('[rollback] The vault:path_access authorization detail type was created by hand; it is left in place.');
+  console.log('[rollback] The vault:path_access authorization detail type is tenant-wide and shared; it is left in place.');
   console.log('[verify] rollback complete');
 }
 
 // -- main ---------------------------------------------------------------------
-const token = await getAdminToken();
+const adminTokenPromise = getAdminToken();
+const token = await adminTokenPromise;
 if (ROLLBACK) {
   await rollback(token);
   process.exit(0);
 }
 
-printAuthDetailTypeInstructions();
+await ensureAuthDetailType();
 
 const attrId = await upsertAttribute(token);
 // Small delay to allow attribute to propagate/index
@@ -1022,9 +1023,6 @@ console.log('');
 console.log(' IMPORTANT: open the access policy in the Verify Admin UI, click');
 console.log(' Save then Publish so it goes ACTIVE. API-created policies sit in');
 console.log(' IDLE state until you do this once.');
-console.log('');
-console.log(` IMPORTANT: the ${RAR_TYPE} authorization detail type must exist`);
-console.log(' on the tenant (manual step printed at the top of this run).');
 console.log('');
 console.log(' Next: bash infra/vault/bootstrap-vault.sh');
 console.log('--------------------------------------------------------------');

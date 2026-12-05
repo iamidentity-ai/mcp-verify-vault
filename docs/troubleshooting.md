@@ -161,7 +161,7 @@ Expected: a record whose `entity_id` matches `vault read -field=id identity/enti
 
 **Diagnosis.** The OBO carries no `authorization_details` entry of type `vault:path_access` whose `path` and `capabilities` cover this read. Causes:
 
-*   The `vault:path_access` authorization detail type is not registered in IBM Verify, so Verify dropped the RAR (see [Configure IBM Verify](./verify-setup.md#register-the-vaultpath_access-authorization-detail-type)).
+*   The `vault:path_access` authorization detail type is not registered in IBM Verify, so Verify dropped the RAR. Re-run `npm run bootstrap` in `infra/verify/` (it creates the type) and check that the admin API client has the Manage authorization detail types entitlement (see [Configure IBM Verify](./verify-setup.md#pre-requisite-create-the-admin-api-client)).
 *   The Token Exchange app does not allow that type. Re-run the Verify bootstrap; it updates the app in place.
 *   On the VIP path, the second-leg `jwt_bearer` call did not re-send `authorization_details` (see [#6](#6-ibm-verify-token-exchange-returns-scope-mfa_challenge-instead-of-an-obo)). The included code does this; check it if you forked it.
 *   You changed `VAULT_DB_MOUNT`, `VAULT_ROLE`, or `VAULT_VIP_ROLE` in `mcp-server/.env` so the RAR names a different path from the one the MCP server reads.
