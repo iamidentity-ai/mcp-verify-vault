@@ -24,7 +24,7 @@ The bootstrap script calls the IBM Verify admin API. That API needs its own API 
     *   Manage application lifecycle
     *   Manage attribute sources
     *   Manage entitlements
-    *   Read users and groups (any entitlement that allows reading users works; the bootstrap only searches by username)
+    *   Read all users (`readUsers`, verified; any entitlement that allows reading users works, the bootstrap only searches by username)
 4.  Save the API client. On the resulting page, copy the **Client ID** and **Client Secret**. 
 
 Keep both values handy. You will write them to Vault in the next step.

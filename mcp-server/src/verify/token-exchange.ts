@@ -205,6 +205,8 @@ export async function triggerOAuthMfaPush(challengeToken: string): Promise<strin
     // of a stack trace.
     throw new MfaError('mfa_no_factor', 'user has no registered userPresence factor');
   }
+  mfaDebug({ event: 'mfa_factor_picked', candidates: candidates.length, factorId: pick.id,
+    device: pick.attributes?.deviceName ?? pick.attributes?.deviceType, created: pick.created });
   const factorId: string | undefined = pick.id;
   const authenticatorId: string | undefined = pick.references?.authenticatorId;
   if (!factorId || !authenticatorId) {
@@ -274,6 +276,7 @@ export async function pollOAuthMfaStatus(
       headers: { Authorization: `Bearer ${challengeToken}`, Accept: 'application/json' },
     });
     if (!res.ok) {
+      mfaDebug({ event: 'mfa_poll', status: res.status });
       // Transient? Back off and retry until outer timeout.
       await new Promise((r) => setTimeout(r, intervalMs));
       continue;
@@ -282,6 +285,7 @@ export async function pollOAuthMfaStatus(
     // working poll reads validation.assertion. Accept both keys defensively.
     const data = (await res.json()) as { state?: string; assertion?: string; jwt?: string };
     const state = data.state;
+    mfaDebug({ event: 'mfa_poll', status: res.status, state });
     if (state === 'VERIFY_SUCCESS') {
       const assertion = data.assertion ?? data.jwt;
       if (!assertion) {
@@ -351,5 +355,12 @@ function extractJti(jwt: string): string | undefined {
     return typeof payload['jti'] === 'string' ? payload['jti'] : undefined;
   } catch {
     return undefined;
+  }
+}
+
+// Debug aid (MCP_DEBUG_OBO=1): MFA factor choice and poll states, never tokens.
+function mfaDebug(fields: Record<string, unknown>): void {
+  if (process.env.MCP_DEBUG_OBO === '1') {
+    console.log(JSON.stringify({ ts: new Date().toISOString(), service: 'vva-mcp-server', ...fields }));
   }
 }
