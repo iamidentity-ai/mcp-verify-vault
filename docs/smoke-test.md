@@ -46,7 +46,7 @@ https://<your-tenant>.verify.ibm.com/oauth2/authorize?...
       source .clinician-token.env
 ```
 
-Open the URL in a browser, sign in as the clinician whose `upn` matches the `CLINICIAN_UPN` value in `agent/.env`, and the script does the rest. Then load the token into your shell:
+Open the URL in a browser, sign in as the clinician whose `upn` matches the `CLINICIAN_UPN` value in `agent/.env`, and the script does the rest. Use a username you listed in `VERIFY_CLINICIAN_USERNAMES`: Vault only has an entity for those clinicians, and any other account gets `no alias found` ([troubleshooting #5b](./troubleshooting.md#5b-no-alias-found)). Then load the token into your shell:
 
 ```bash
 source .clinician-token.env
@@ -102,12 +102,12 @@ All four tests returned. The full chain is working.
 Test 4 is the proof. The flow is, in order:
 
 1.  The script POSTs `get_patient_record` for MRN `A0042` to the MCP server.
-2.  The MCP server starts the Token Exchange against IBM Verify. Verify's access policy fires `ACTION_MFA_ALWAYS` because the RAR matches the `healthcareVipRequest` attribute.
+2.  The MCP server starts the Token Exchange against IBM Verify with a RAR for `database/creds/healthcare-records-vip`. Verify's access policy fires `ACTION_MFA_ALWAYS` because that RAR makes the `healthcareRarPresent` attribute true.
 3.  IBM Verify pushes a notification to the clinician's enrolled mobile device.
 4.  The MCP server log shows the poll loop: `[verify] polling MFA assertion (attempt 1)... (attempt 2)...`.
 5.  You tap **Approve** on your phone.
 6.  The MCP server log shows `[verify] MFA approved after N attempts`.
-7.  The MCP server hands the resulting OBO JWT to Vault. The PostgreSQL log shows the CREATE ROLE, GRANT, SELECT, REASSIGN, and DROP ROLE statements firing in under a second.
+7.  The MCP server hands the resulting OBO JWT to Vault as the Vault token on `GET /v1/database/creds/healthcare-records-vip`. Vault checks the agent's ceiling policy, the clinician's policy, and the RAR, then the database engine mints the role. The PostgreSQL log shows the CREATE ROLE, GRANT, SELECT, and DROP ROLE statements firing in under a second, and the MCP server log shows a `vault_creds_issued` line for `database/creds/healthcare-records-vip` with `"mfa":true`.
 8.  The MCP server returns the patient record JSON to the smoke-test script.
 
 If your phone never rings, you did not get to step 3. The most common reasons are listed in the next section.
@@ -118,7 +118,7 @@ If your phone never rings, you did not get to step 3. The most common reasons ar
 
 **401 on Test 2.** The clinician access token is expired or for the wrong tenant. IBM Verify access tokens default to a one-hour lifetime; if more than an hour has passed since you ran the authorize flow, repeat it. If the token is fresh, the most likely cause is `VERIFY_TENANT_HOST` in `mcp-server/.env` not matching the tenant that minted the token; double-check both.
 
-**Test 4 hangs.** Two common causes. First, the access policy in IBM Verify is in state `IDLE` rather than `ACTIVE`. Sign into the Admin UI, open **Security** then **Policies**, find **Healthcare-VIP-Step-Up**, click into it, click Save then Publish. The policy state column should now read **Active**. Second, the clinician has no enrolled push factor. Sign into the IBM Verify self-service portal with that clinician's credentials and enroll the IBM Verify mobile authenticator.
+**Test 4 hangs.** Two common causes. First, the access policy in IBM Verify is in state `IDLE` rather than `ACTIVE`. Sign into the Admin UI, open **Security** then **Policies**, find **HealthcareStepUp**, click into it, click Save then Publish. The policy state column should now read **Active**. Second, the clinician has no enrolled push factor. Sign into the IBM Verify self-service portal with that clinician's credentials and enroll the IBM Verify mobile authenticator.
 
 **Test 4 returns `mfa_denied`.** Either the user tapped **Deny** on the push, or the push timed out. The MCP server log shows which: `[verify] MFA denied by user` versus `[verify] MFA timeout after 120s`. Re-run the test and approve within 90 seconds.
 
@@ -145,12 +145,12 @@ Expected sequence:
 What just happened end-to-end:
 
 - The agent called `get_patient_record` with `mrn=A0042`.
-- The MCP server's Step A discovery mint ran under the `patient_read` RAR (no MFA — policy ACTION_ALLOW). The plugin returned an ephemeral Postgres role, the row was read, `vip_flag` came back true.
-- The MCP server's Step B re-fired Token Exchange with the `patient_read_vip` RAR. Verify's CELX matched, the policy fired `ACTION_MFA_ALWAYS`, and `/oauth2/token` returned `scope: mfa_challenge` with a challenge access_token.
+- The MCP server's Step A discovery mint asked for a RAR on `database/creds/healthcare-records` (no MFA: policy ACTION_ALLOW). Vault returned an ephemeral Postgres role, the row was read, `vip_flag` came back true.
+- The MCP server's Step B re-fired Token Exchange with a RAR on `database/creds/healthcare-records-vip`, again with the agent's token as the actor. Verify's CELX matched that path, the policy fired `ACTION_MFA_ALWAYS`, and `/oauth2/token` returned `scope: mfa_challenge` with a challenge access_token.
 - The MCP server used the challenge token to call `/v2.0/factors`, found the clinician's userPresence factor, posted a verification to `/v1.0/authenticators/{id}/verifications`, got back a `transactionUri`, and polled until `state: VERIFY_SUCCESS` arrived with an assertion JWT.
-- The MCP server re-called `/oauth2/token` with `grant_type=jwt-bearer`, the assertion, and the SAME RAR re-attached (Verify does not propagate `authorization_details` through the second leg by default).
+- The MCP server re-called `/oauth2/token` with `grant_type=jwt-bearer`, the assertion, and the SAME RAR and actor token re-attached (Verify does not propagate `authorization_details` through the second leg by default).
 - Verify returned a post-MFA OBO carrying `authorization_details` signed into the JWT.
-- The MCP server presented that OBO to the verify-rar Vault plugin, which validated the RAR shape against the role's `rar_mappings`, minted a fresh 5-minute Postgres role, the MCP server ran the full `SELECT`, and the chart returned.
+- The MCP server read `database/creds/healthcare-records-vip` from Vault with that OBO. Vault matched the RAR, the agent's ceiling, and the clinician's policy, the database engine minted a fresh 5-minute Postgres role, the MCP server ran the full `SELECT`, revoked both leases, and the chart returned.
 
 Try the denial paths too:
 

@@ -3,8 +3,9 @@
 A small HTTP server that hosts a Strands agent loop. The clinician's
 IBM Verify access token arrives as an ``Authorization: Bearer`` header.
 The agent forwards it to the MCP server unchanged. Everything in the
-security chain (Token Exchange, RAR, step-up MFA, OBO mint, the Vault
-verify-rar plugin, the ephemeral PostgreSQL credential) happens INSIDE
+security chain (Token Exchange, RAR, step-up MFA, OBO mint, Vault's
+OBO evaluation and database secrets engine, the ephemeral PostgreSQL
+credential) happens INSIDE
 the MCP server. The agent is a transport, not a security boundary.
 
 Run locally:

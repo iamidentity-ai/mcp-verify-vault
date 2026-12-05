@@ -1,6 +1,13 @@
 # Local infrastructure for the mcp-verify-vault cookbook.
-# Brings up Postgres (with seeded healthcare data) and Vault (dev mode, in-memory).
-# Both bind to 127.0.0.1 by default so nothing is exposed to the host network.
+# Brings up Postgres (with seeded healthcare data) and Vault Enterprise
+# (dev mode, in-memory). Both bind to 127.0.0.1 by default so nothing is
+# exposed to the host network.
+#
+# Vault Enterprise 2.1.1 or later is required: the lab uses Vault's native
+# agentic IAM features (OAuth resource server profiles, the Agent Registry,
+# and RAR evaluation of the vault:path_access type). The OSS image does not
+# have these endpoints. Set VAULT_LICENSE in infra/.env before bringing the
+# stack up.
 
 services:
   postgres:
@@ -24,7 +31,10 @@ services:
       retries: 10
 
   vault:
-    image: hashicorp/vault:1.18
+    # Default tag follows the hashicorp/vault-enterprise "<version>-ent"
+    # convention. If your registry does not have this exact tag, set
+    # VAULT_IMAGE in infra/.env to any Vault Enterprise 2.1.1+ image.
+    image: ${VAULT_IMAGE:-hashicorp/vault-enterprise:2.2.2-ent}
     container_name: vva-vault
     restart: unless-stopped
     cap_add:
@@ -33,14 +43,12 @@ services:
       VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_DEV_ROOT_TOKEN:-vva-dev-root-token}
       VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
       VAULT_ADDR: http://127.0.0.1:8200
+      VAULT_LICENSE: ${VAULT_LICENSE:?VAULT_LICENSE must be set in infra/.env (Vault Enterprise license string; see docs/vault-setup.md)}
     ports:
       - "127.0.0.1:8200:8200"
     command:
       - server
       - -dev
-      - -dev-plugin-dir=/vault/plugins
-    volumes:
-      - ./vault/plugins:/vault/plugins:ro
 
 volumes:
   postgres-data:

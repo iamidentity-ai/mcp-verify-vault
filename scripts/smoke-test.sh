@@ -59,4 +59,5 @@ run_tool "Test 4 result" '{"name":"get_patient_record","arguments":{"mrn":"A0042
 echo ""
 echo " All four tests returned. If Test 4 came back with the patient data,"
 echo " the full chain (Verify Token Exchange → step-up MFA → OBO →"
-echo " Vault verify-rar → ephemeral Postgres role → SELECT) is working."
+echo " Vault OBO check (ceiling + clinician policy + RAR) → ephemeral Postgres"
+echo " role → SELECT) is working."

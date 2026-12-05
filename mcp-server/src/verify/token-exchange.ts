@@ -14,7 +14,7 @@ const TE_SECRET_PATH = 'secret/data/VERIFY_TE_CLIENT_SECRET';
 const TE_SECRET_FIELD = 'value';
 const TE_SECRET_ENV_FALLBACK = 'VERIFY_TE_CLIENT_SECRET';
 
-// MFA poll defaults — match canonical conventions
+// MFA poll defaults, matching canonical conventions
 const MFA_POLL_INTERVAL_MS = Number(process.env.MFA_POLL_INTERVAL_MS) || 3000;
 const MFA_POLL_TIMEOUT_MS = Number(process.env.MFA_POLL_TIMEOUT_MS) || 120_000;
 
@@ -34,13 +34,17 @@ async function teClientSecret(): Promise<string> {
  *     + the SAME RAR re-attached so the post-MFA OBO carries policy-attested
  *     authorization_details.
  *
- * Caller provides the actor token (a Vault-issued JWT identity token or a
- * SPIRE SVID). MFA is driven automatically — no callback required.
+ * Caller provides the actor token: an access token the MCP server minted
+ * for the agent identity app via client_credentials (see actor-token.ts).
+ * The Verify TE app requires it (actorTokenRequired:true) and copies the
+ * actor's sub into the OBO at actor-token.sub. MFA is driven automatically,
+ * no callback required.
  *
  * The resulting OBO is presented directly to Vault as the X-Vault-Token.
- * Vault's OAuth-RS profile validates it against the Verify JWKS, resolves
- * the agent-identity entity-alias, and passes the token to the verify-rar
- * plugin for the rar_mappings check.
+ * Vault's OAuth resource server profile validates it against the Verify
+ * JWKS, resolves the clinician (sub) and the agent (actor-token.sub) to
+ * Vault entities, and authorizes the request against the intersection of
+ * the agent's ceiling policy, the clinician's policies, and the RAR.
  */
 export async function exchangeToken(
   req: TokenExchangeRequest,
@@ -50,11 +54,12 @@ export async function exchangeToken(
   // (cached 5 min); on 401/403 invalidate and retry once in case the secret
   // was rotated between fetches.
   //
-  // actor_token is OPTIONAL in this cookbook. The Verify TE app is configured
-  // with actorTokenRequired:false (see infra/verify/bootstrap-verify.ts for
-  // the rationale + production-hardening upgrade path). If the caller passes
-  // an empty string, we omit actor_token + actor_token_type from the form so
-  // Verify does not try to validate an empty token.
+  // actor_token is required by the Verify TE app (actorTokenRequired:true,
+  // see infra/verify/bootstrap-verify.ts). It is an access token, so the
+  // actor_token_type is the access_token URN, matching the app's
+  // actorTokenTypes. An empty actorToken is still tolerated here (the form
+  // omits it) so unit tests can exercise the MFA helpers in isolation; a
+  // real call without it fails at Verify.
   let secret = await teClientSecret();
   function tePayload(s: string): URLSearchParams {
     const p = new URLSearchParams({
@@ -68,7 +73,7 @@ export async function exchangeToken(
     });
     if (actorToken) {
       p.set('actor_token', actorToken);
-      p.set('actor_token_type', 'urn:ietf:params:oauth:token-type:jwt');
+      p.set('actor_token_type', 'urn:ietf:params:oauth:token-type:access_token');
     }
     return p;
   }
@@ -124,13 +129,17 @@ export async function exchangeToken(
     throw new MfaError('mfa_timeout', 'User did not respond to push within timeout');
   }
 
-  // Leg 2: jwt_bearer with the MFA assertion + RE-SEND the same RAR.
+  // Leg 2: jwt_bearer with the MFA assertion + RE-SEND the same RAR and the
+  // same actor token. Vault needs actor-token.sub in the post-MFA OBO too;
+  // whether Verify's jwt_bearer leg honours actor_token is not documented,
+  // so check the decoded OBO if the VIP path fails with "no alias found".
   // exchangeMfaAssertionWithRAR throws on non-2xx so any other error surfaces.
   const leg2Body = await exchangeMfaAssertionWithRAR(
     pollResult.assertion,
     req.scope,
     req.authorizationDetails,
     secret,
+    actorToken,
   );
 
   return {
@@ -292,15 +301,19 @@ export async function pollOAuthMfaStatus(
  * Second-leg jwt_bearer call. After MFA approval we POST the assertion back
  * to /oauth2/token with grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer.
  *
- * CRITICAL — Verify does NOT propagate authorization_details through the
+ * CRITICAL: Verify does NOT propagate authorization_details through the
  * second leg by default. The wrapper MUST re-send them or the resulting OBO
- * has no Verify-attested RAR.
+ * has no Verify-attested RAR, and Vault answers RAR_NO_MATCH.
+ *
+ * The actor token is re-sent as well when provided (see the Leg 2 comment
+ * in exchangeToken).
  */
 export async function exchangeMfaAssertionWithRAR(
   assertion: string,
   scope: string,
   authorizationDetails: import('./types.js').RarEntry[] | undefined,
   exchangeSecret: string,
+  actorToken?: string,
 ): Promise<Record<string, unknown>> {
   const params: Record<string, string> = {
     grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
@@ -311,6 +324,10 @@ export async function exchangeMfaAssertionWithRAR(
   };
   if (authorizationDetails && authorizationDetails.length > 0) {
     params.authorization_details = JSON.stringify(authorizationDetails);
+  }
+  if (actorToken) {
+    params.actor_token = actorToken;
+    params.actor_token_type = 'urn:ietf:params:oauth:token-type:access_token';
   }
 
   const res = await fetch(`${BASE}/oauth2/token`, {

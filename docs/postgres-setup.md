@@ -1,6 +1,6 @@
 ## PostgreSQL Deployment
 
-The clinical database is the simplest piece of the stack but it is also where the real protection shows. The schema has three tables in a `clinical` schema (clinicians, patients, visits) and a role template called `healthcare_read_template` that has SELECT on the `clinical` schema and nothing else. Every time the agent does a tool call, the verify-rar plugin creates a fresh ephemeral role that inherits from that template, the MCP server uses it for a single SELECT, and the role is dropped 5 minutes later. Bring this up first; the rest of the stack assumes it is there.
+The clinical database is the simplest piece of the stack but it is also where the real protection shows. The schema has three tables in a `clinical` schema (clinicians, patients, visits) and a role template called `healthcare_read_template` that has SELECT on the `clinical` schema and nothing else. Every time the agent does a tool call, Vault's database secrets engine creates a fresh ephemeral role that is granted that template, the MCP server uses it for a single SELECT, and the role is dropped 5 minutes later. The container came up alongside Vault in [Vault Deployment, Part 1](./vault-setup.md); this chapter confirms the data is there.
 
 ## Bring it up
 
@@ -41,16 +41,16 @@ docker exec vva-postgres psql -U vva_admin -d healthcare \
   -c "\du healthcare_read_template"
 ```
 
-Expected: a line showing `healthcare_read_template` with the attribute `Cannot login`. That last bit is intentional. The template is not for direct login. The verify-rar plugin uses it as the inheritance parent when it mints ephemeral roles; the ephemeral roles themselves have a password and `LOGIN`.
+Expected: a line showing `healthcare_read_template` with the attribute `Cannot login`. That last bit is intentional. The template is not for direct login. Vault's database roles grant it to each ephemeral role they mint; the ephemeral roles themselves have a password and `LOGIN`.
 
-Confirm the admin role the Vault plugin uses:
+Confirm the admin role Vault's database secrets engine connects as:
 
 ```bash
 docker exec vva-postgres psql -U vva_admin -d healthcare \
   -c "\du vva_admin"
 ```
 
-Expected: a line showing `vva_admin` with `Superuser` or at least `Create role` in the attributes column. The plugin needs the right to CREATE ROLE, GRANT membership, and DROP ROLE; the simplest local-dev setup is to make it a superuser.
+Expected: a line showing `vva_admin` with `Superuser` or at least `Create role` in the attributes column. Vault needs the right to CREATE ROLE, GRANT membership, and DROP ROLE; the simplest local-dev setup is to make it a superuser.
 
 ## What you might add
 
@@ -69,7 +69,7 @@ For most demos the seeded ten patients are fine. If you want to expand the datas
 
 ## What you just did
 
-You started a local PostgreSQL container, confirmed it loaded ten seeded patients (two VIP), and confirmed the two roles the verify-rar plugin needs are in place: `vva_admin` (the plugin's admin user) and `healthcare_read_template` (the inheritance parent for ephemeral roles).
+You started a local PostgreSQL container, confirmed it loaded ten seeded patients (two VIP), and confirmed the two roles Vault's database secrets engine needs are in place: `vva_admin` (the user Vault connects as) and `healthcare_read_template` (the role granted to each ephemeral role).
 
 ## What you'll do next
 

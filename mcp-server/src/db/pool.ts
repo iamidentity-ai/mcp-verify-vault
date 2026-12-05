@@ -1,5 +1,5 @@
 import * as pg from 'pg';
-import type { MintedCred } from '../vault/verify-rar-client.js';
+import type { MintedCred } from '../vault/vault-client.js';
 
 const PG_HOST = process.env.POSTGRES_HOST ?? '127.0.0.1';
 const PG_PORT = Number(process.env.POSTGRES_PORT ?? 5432);
@@ -10,7 +10,7 @@ const MCP_DB_DEBUG = process.env.MCP_DB_DEBUG === '1';
 
 /**
  * Run a parameterised SQL query as the ephemeral Postgres user just minted
- * by the verify-rar plugin.
+ * by Vault's database secrets engine.
  *
  * Opens a one-shot pg.Pool authenticated as the ephemeral user, runs the
  * query, closes the pool, and returns the rows. The caller is responsible for

@@ -7,7 +7,7 @@ process.env.VERIFY_TE_CLIENT_ID = 'test-client-id';
 process.env.VERIFY_TE_CLIENT_SECRET = 'test-client-secret';
 process.env.MFA_POLL_INTERVAL_MS = '10'; // fast poll for tests
 
-const { triggerOAuthMfaPush, pollOAuthMfaStatus, exchangeMfaAssertionWithRAR } = await import(
+const { triggerOAuthMfaPush, pollOAuthMfaStatus, exchangeMfaAssertionWithRAR, exchangeToken } = await import(
   './token-exchange.js'
 );
 
@@ -143,8 +143,9 @@ describe('exchangeMfaAssertionWithRAR', () => {
     const result = await exchangeMfaAssertionWithRAR(
       'mfa-assertion-jwt',
       'healthcare:patient:read',
-      [{ type: 'urn:smt:agent:healthcare', operationDetails: { action: 'patient_read_vip' } }],
+      [{ type: 'vault:path_access', path: 'database/creds/healthcare-records-vip', capabilities: ['read'] }],
       'test-client-secret',
+      'actor-access-token',
     );
 
     expect(result.access_token).toBe('obo-jwt');
@@ -153,7 +154,27 @@ describe('exchangeMfaAssertionWithRAR', () => {
     expect(body.get('grant_type')).toBe('urn:ietf:params:oauth:grant-type:jwt-bearer');
     expect(body.get('assertion')).toBe('mfa-assertion-jwt');
     expect(body.get('client_secret')).toBe('test-client-secret');
-    expect(JSON.parse(body.get('authorization_details') ?? '[]')[0].operationDetails.action).toBe('patient_read_vip');
+    expect(JSON.parse(body.get('authorization_details') ?? '[]')[0]).toEqual({
+      type: 'vault:path_access',
+      path: 'database/creds/healthcare-records-vip',
+      capabilities: ['read'],
+    });
+    expect(body.get('actor_token')).toBe('actor-access-token');
+    expect(body.get('actor_token_type')).toBe('urn:ietf:params:oauth:token-type:access_token');
+  });
+
+  it('omits actor_token when none is supplied', async () => {
+    let posted: RequestInit | undefined;
+    mockFetch((_url, init) => {
+      posted = init;
+      return new Response(JSON.stringify({ access_token: 'obo-jwt' }), { status: 200 });
+    });
+
+    await exchangeMfaAssertionWithRAR('a', 's', [], 'secret');
+
+    const body = new URLSearchParams(posted?.body as string);
+    expect(body.has('actor_token')).toBe(false);
+    expect(body.has('authorization_details')).toBe(false);
   });
 
   it('throws on non-2xx response', async () => {
@@ -162,5 +183,34 @@ describe('exchangeMfaAssertionWithRAR', () => {
     await expect(
       exchangeMfaAssertionWithRAR('a', 's', [], 'secret'),
     ).rejects.toThrow(/jwt_bearer failed \(400\)/);
+  });
+});
+
+describe('exchangeToken', () => {
+  it('sends subject + actor tokens (access_token type) and the RAR on leg 1', async () => {
+    let posted: RequestInit | undefined;
+    mockFetch((_url, init) => {
+      posted = init;
+      return new Response(
+        JSON.stringify({ access_token: 'h.eyJqdGkiOiJqLTEifQ.s', expires_in: 300, scope: 'healthcare:patient:read' }),
+        { status: 200 },
+      );
+    });
+
+    const rar = [{ type: 'vault:path_access', path: 'database/creds/healthcare-records', capabilities: ['read'] }];
+    const result = await exchangeToken(
+      { subjectToken: 'clinician-token', scope: 'healthcare:patient:read', authorizationDetails: rar },
+      'actor-token',
+    );
+
+    const body = new URLSearchParams(posted?.body as string);
+    expect(body.get('grant_type')).toBe('urn:ietf:params:oauth:grant-type:token-exchange');
+    expect(body.get('subject_token')).toBe('clinician-token');
+    expect(body.get('subject_token_type')).toBe('urn:ietf:params:oauth:token-type:access_token');
+    expect(body.get('actor_token')).toBe('actor-token');
+    expect(body.get('actor_token_type')).toBe('urn:ietf:params:oauth:token-type:access_token');
+    expect(JSON.parse(body.get('authorization_details') ?? '[]')).toEqual(rar);
+    expect(result.vipPath).toBe(false);
+    expect(result.jti).toBe('j-1');
   });
 });
