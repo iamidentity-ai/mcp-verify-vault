@@ -182,7 +182,7 @@ write_role "${ROLE_STANDARD}"
 write_role "${ROLE_VIP}"
 
 # ── 8. OAuth resource server profile: trust JWTs signed by IBM Verify ────────
-# No audiences: IBM Verify STS-issued tokens are not audience-restricted for
+# clock_skew_leeway=60 tolerates Docker VM clock drift. No audiences: IBM Verify STS-issued tokens are not audience-restricted for
 # Vault. RAR stays required (optional_authorization_details defaults false).
 jq -n \
   --arg iss "${VERIFY_ISSUER}" \
@@ -194,6 +194,7 @@ jq -n \
     jwks_uri: $jwks,
     user_claim: "sub",
     actor_claim: $actor,
+    clock_skew_leeway: 60,
     supported_algorithms: ["RS256"]
   }' | vcli_json write "sys/config/oauth-resource-server/${OAUTH_PROFILE_NAME}" - >/dev/null
 echo "[bootstrap] OAuth resource server profile ${OAUTH_PROFILE_NAME} written (actor_claim ${ACTOR_CLAIM})."

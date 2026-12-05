@@ -86,6 +86,23 @@ ensure_alias() {
   log "Entity alias ${ext} bound to entity ${entity_id} (issuer ${issuer})."
 }
 
+# ensure_registration <entity_id> <display_name> <description>
+# Vault answers HTTP 400 "OAuth credentials require the entity to have an agent
+# registration" for ANY entity an OBO resolves to (the clinician as well as the
+# agent) until it has an Agent Registry record. Create-or-update by entity id.
+ensure_registration() {
+  local entity_id="$1" display="$2" desc="$3" reg_id body
+  body=$(jq -n --arg dn "${display}" --arg eid "${entity_id}" --arg d "${desc}" \
+    '{display_name: $dn, entity_id: $eid, description: $d}')
+  reg_id=$(vcli read -format=json "agent-registry/registration/entity-id/${entity_id}" 2>/dev/null | jq -r '.data.id // empty' || true)
+  if [ -n "${reg_id}" ]; then
+    log "Agent Registry record for ${display} already exists."
+    return 0
+  fi
+  echo "${body}" | vcli_json write agent-registry/register - >/dev/null
+  log "Agent Registry record ${display} created."
+}
+
 # add_clinician <verify_user_id> <name>
 add_clinician() {
   local user_id="$1" name="$2" issuer entity_name entity_id
@@ -99,6 +116,7 @@ add_clinician() {
   entity_name="clinician-$(printf '%s' "${name}" | tr -c 'A-Za-z0-9._-' '-')"
   entity_id=$(ensure_entity "${entity_name}" "${user_id}")
   ensure_alias "${entity_id}" "${user_id}" "${issuer}"
+  ensure_registration "${entity_id}" "${entity_name}" "Clinician (Verify user ${user_id})"
   vcli write "identity/entity/name/${entity_name}" policies="${CLINICIAN_POLICY}" >/dev/null
   log "Entity ${entity_name} has policy ${CLINICIAN_POLICY}."
 }
